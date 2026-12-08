@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from .. import detect as det
@@ -103,7 +103,8 @@ def _owner(mid: str) -> str:
 
 # ------------------------------------------------------------------------ edges after member moves
 
-def _exact_edges_for(rf: RepoFacts, classes: set[str], moves: dict[str, str]) -> set[tuple[str, str]]:
+def _exact_edges_for(rf: RepoFacts, classes: set[str], moves: dict[str, str],
+                     stubs: set[str] | frozenset = frozenset()) -> set[tuple[str, str]]:
     """All dependencies of ``classes`` after the member moves, from the member rows.
 
     An import counts only where the dependency was import-only before (an
@@ -124,7 +125,7 @@ def _exact_edges_for(rf: RepoFacts, classes: set[str], moves: dict[str, str]) ->
     def target(src: str, tgt: str, b: str, kind: str) -> str:
         """New owner of a dependency target; a type reference made only to reach static members that all
         move (``Beta.twice()``) goes to their new owner."""
-        if tgt in moves:
+        if tgt in moves and tgt not in stubs:      # a delegating method stays: its callers do not change
             return moves[tgt]
         if kind == "type_ref" and "#" in src and "#" not in tgt:
             via = [t for t, top, k in ix.member_uses.get(src, []) if top == b and "#" in t]
@@ -137,14 +138,21 @@ def _exact_edges_for(rf: RepoFacts, classes: set[str], moves: dict[str, str]) ->
             add(moves.get(src, c), target(src, tgt, b, kind), kind)
         for src, a, tgt, kind in ix.rows_to.get(c, []):
             add(moves.get(src, a), target(src, tgt, c, kind), kind)
+    for m in stubs:                                # the delegate calls the moved body
+        a = rf.top.get(_owner(m), _owner(m))
+        if a in classes or moves[m] in classes:
+            add(a, moves[m], "call")
     return out
 
 
-def apply_member_moves(rf: RepoFacts, edges: set[tuple[str, str]], moves: dict[str, str]) -> set[tuple[str, str]]:
+def apply_member_moves(rf: RepoFacts, edges: set[tuple[str, str]], moves: dict[str, str],
+                       stubs: set[str] | frozenset = frozenset()) -> set[tuple[str, str]]:
     """Exact class dependencies after member moves (``member id -> new top-level owner``).
 
     Every dependency of an old owner, a new owner or a class that uses a moved
-    member is recomputed from the member-level rows; the others are unchanged."""
+    member is recomputed from the member-level rows; the others are unchanged.
+    ``stubs``: moved methods that keep a delegating method in the old class (callers still use the old class,
+    which now uses the new one)."""
     if not moves:
         return set(edges)
     ix = index(rf)
@@ -152,7 +160,7 @@ def apply_member_moves(rf: RepoFacts, edges: set[tuple[str, str]], moves: dict[s
     for m in moves:
         touched |= {a for _, a in ix.member_users.get(m, [])}
     out = {e for e in edges if e[0] not in touched and e[1] not in touched}
-    return out | _exact_edges_for(rf, touched, moves)
+    return out | _exact_edges_for(rf, touched, moves, stubs)
 
 
 # ------------------------------------------------------------------------ candidate member moves
@@ -382,7 +390,8 @@ def candidates(rf: RepoFacts, focus: list[tuple[str, str]], edges: set[tuple[str
             iface = interface_name(op)
             adds = {(s, iface), (t, iface)} | {(iface, x) for x in rf.signature_types(methods) if x != t}
             out.setdefault(f"invert:{s}>{t}", Candidate(f"invert:{s}>{t}", [op], inversion_cost(methods),
-                                                        {(s, t)}, adds, label=f"invert {s} -> {t}"))
+                                                        {(s, t)}, adds, {f"invert:{s}>{t}"},
+                                                        label=f"invert {s} -> {t}"))
         used = {m for m in e.target_members if "#" in m}
         if used and e.kinds <= MOVABLE_KINDS | {"type_ref"}:
             # the exact effect (computed from the member rows) decides whether the dependency disappears
@@ -558,6 +567,9 @@ def class_hub_plans(rf: RepoFacts, gid: str, hub: str, time_limit: float = 60.0,
                                        "and balanced, test classes counted as clients) at this commit"}
     focus = [e for e in edges if hub in e]
     cands = candidates(rf, focus, edges)
+    roles = role_interfaces(rf, hub, edges)
+    cands += roles
+    info["role_interfaces"] = len(roles)
     info["candidates"] = len(cands)
     info["by_kind"] = dict(_kinds(cands))
     if not cands:
@@ -602,6 +614,80 @@ def class_hub_plans(rf: RepoFacts, gid: str, hub: str, time_limit: float = 60.0,
         m.add(terms, lb=(1 + bal) * fixed_in - (1 - bal) * fixed_out - big + 1e-3)
 
     return _plans_for(rf, gid, nodes, cands, edges, measure, time_limit, backend), info
+
+
+ROLE_MIN_SIM = 0.3          # Jaccard similarity of two clients' method sets for one role interface
+ROLE_CLIENT_COST = 0.5      # per client that switches to the role interface
+
+
+def role_interfaces(rf: RepoFacts, hub: str, edges: set[tuple[str, str]]) -> list[Candidate]:
+    """Role interfaces for a hub-like class (Interface Segregation, Martin 1996; Extract Interface, Fowler).
+
+    The clients that use the hub only through its instance methods (``RepoFacts.invertible``) are grouped by the
+    methods they call: clients whose method sets are similar (Jaccard at least ``ROLE_MIN_SIM``) form a community
+    (Leiden, fixed seed), and all of them together are one more group. Each group gets ONE interface with the
+    methods its clients use, in the hub's own package, which the hub implements; the clients then depend on the
+    interface. The hub loses one incoming dependency per client and gains one outgoing one (it implements the
+    interface), where inverting each client separately (an interface per client package) adds an outgoing
+    dependency per client package. The interface itself has many users but almost no dependencies, so it is not a
+    hub by Arcan's rule. The MILP of :func:`class_hub_plans` chooses among these and the other candidates (a
+    client is inverted at most once), and the whole-repository simulation decides."""
+    import networkx as nx
+    from itertools import combinations
+    from .cluster_split import communities
+    from .facts import tokens
+    pkg = rf.package.get(hub)
+    if not pkg:
+        return []
+    clients: dict[str, set[str]] = {}
+    for (s, t) in edges:
+        if t != hub or s == hub:
+            continue
+        e = rf.edges.get((s, t))
+        if e is None or e.import_only:
+            continue
+        ms = rf.invertible(e)
+        if ms:
+            clients[s] = set(ms)
+    if len(clients) < 2:
+        return []
+    g = nx.Graph()
+    g.add_nodes_from(sorted(clients))
+    for a, b in combinations(sorted(clients), 2):
+        j = len(clients[a] & clients[b]) / len(clients[a] | clients[b])
+        if j >= ROLE_MIN_SIM:
+            g.add_edge(a, b, weight=j)
+    groups = [sorted(c) for c in communities(g, 1.0, "leiden") if len(c) >= 2]
+    every = sorted(clients)
+    if every not in groups:
+        groups.append(every)
+    simple = hub.rsplit(".", 1)[-1]
+    taken = set(rf.simple_names.get(pkg, set()))
+    own = tokens(simple) | {"get", "set", "is", "has", "create", "new", "init", "to", "from", "with"}
+    out = []
+    for k, grp in enumerate(sorted(groups, key=lambda g_: (-len(g_), g_))):
+        methods = sorted(set().union(*(clients[c] for c in grp)))
+        words = Counter(w for m in methods for w in tokens(m.split("#", 1)[1].split("(")[0])
+                        if w not in own and w.isalpha())
+        role = words.most_common(1)[0][0].capitalize() if words and len(grp) < len(clients) else ""
+        name = f"{simple}{role}Role" if role else f"{simple}Role"
+        n_ = 2
+        while name in taken:
+            name = f"{simple}{role}Role{n_}"
+            n_ += 1
+        taken.add(name)
+        iface = f"{pkg}.{name}"
+        ops = [{"op": "extract_interface", "client": c, "provider": hub, "methods": sorted(clients[c]),
+                "interface_package": pkg, "interface": iface, "role_clients": len(grp),
+                "reason": f"{len(grp)} clients of {simple} use the same {len(methods)} methods: one role interface "
+                          f"{name} for them (Interface Segregation)"} for c in grp]
+        adds = {(c, iface) for c in grp} | {(hub, iface)} | {(iface, x) for x in rf.signature_types(methods)
+                                                            if x != hub}
+        cost = round(inversion_cost(methods) + ROLE_CLIENT_COST * len(grp), 3)
+        out.append(Candidate(f"role:{hub}:{k}", ops, cost, {(c, hub) for c in grp}, adds,
+                             {f"invert:{c}>{hub}" for c in grp},
+                             label=f"role interface {name} for {len(grp)} clients of {simple}"))
+    return out
 
 
 def _kinds(cands: list[Candidate]) -> dict[str, int]:

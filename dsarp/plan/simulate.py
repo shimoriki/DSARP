@@ -62,7 +62,9 @@ def apply(rf: RepoFacts, ops: list[dict], state: State | None = None) -> State:
             st.interfaces[o["to_class"]] = o.get("to_package") or rf.package.get(o["from_class"], "")
     if moves:
         from .classlevel import apply_member_moves
-        st.edges = apply_member_moves(rf, st.edges, moves)
+        stubs = {m for o in ops if o["op"] == "move_member" and o.get("delegate")
+                 for m in o.get("members", [o["member"]])}
+        st.edges = apply_member_moves(rf, st.edges, moves, stubs)
     deleted = {o["member"] for o in ops if o["op"] == "delete_member"}
     for o in ops:
         if o["op"] == "move_class":
@@ -90,7 +92,10 @@ def apply(rf: RepoFacts, ops: list[dict], state: State | None = None) -> State:
 
 
 def interface_name(op: dict) -> str:
-    """Name of the interface introduced by an ``extract_interface`` operation."""
+    """Name of the interface introduced by an ``extract_interface`` operation (``interface`` when the operation
+    names it: a role interface shared by several clients)."""
+    if op.get("interface"):
+        return op["interface"]
     simple = op["provider"].rsplit(".", 1)[-1]
     return f"{op['interface_package']}.{simple}Port" if op["interface_package"] else f"{simple}Port"
 

@@ -1079,6 +1079,59 @@ smells in Tika (simulated); elsewhere it makes the smell smaller.
 * The report header names the DSARP version of the report and, if different, the one that built the program
   model.
 
+### 7d11. More and better recommendations on top of the existing planners (version 0.22)
+
+Every planner, rule and score of 0.21 stays as it was; these additions only give the existing simulation,
+checks and score more candidate plans, or verify the plans in a better order. No evolutionary search is used.
+
+| Addition | Where | Smells | What it adds |
+|---|---|---|---|
+| Leiden clustering | `plan/cluster_split.py` | god component | `cluster_leiden_*` plans: Leiden (Traag, Waltman and van Eck, Sci. Rep. 2019) next to Louvain; Leiden's clusters are always connected, Louvain's not |
+| Name similarity | `plan/cluster_split.py` (`with_names`) | god component, feature concentration | `cluster_named_*` plans: Leiden on the atom graph plus edges between classes whose names share rare words (TF-IDF cosine >= 0.35, weight 2 x similarity) |
+| Role interfaces | `plan/classlevel.py` (`role_interfaces`) | hub-like class | clients that use the hub only through its instance methods, grouped by the methods they call (Jaccard, Leiden), share one interface in the hub's package; the hub loses one incoming dependency per client and gains one outgoing (Interface Segregation) |
+| Caller-based Extract Class | `plan/guided.py` (`by_callers`) | hub-like class (tier B) | the hub's members grouped by the clients that use them together, as more candidates for the guided Extract Class |
+| Move Method with a delegate | `plan/scatter_moves.py` (`delegable`), `verify/rewrite.py` | scattered functionality | the body becomes a static method of a concern class; the old method keeps its signature and delegates, so callers, overriding and the public API do not change. Only for methods that need no state of their object, whose signature does not keep the scattering, and that create no class cycle |
+| Different plans | `plan/generator.py`, `plan/restructure.py` (`different`) | all solver plans | a `different` plan that keeps at most half of the best plan's changes (a distance cut): a fallback that does not fail for the same reason |
+| Failure-aware fallbacks | `verify/run.py` (`next_fallback`) | all | after a failed try, plans containing a step the compiler rejected and near copies (80 % the same steps) of the failed plan are tried last |
+| Fallback ranking | `verify/ranking.py` | all | logistic regression on 17 plan features, trained on the verified plans logged in the lessons (`--rank-from` adds other repositories); used only with 30+ examples and a cross-validated AUC >= 0.6 on held-out groups |
+| Affinity features | `plan/facts.py`, `learn/affinity.py` | every Move Class | `community` (the class's Leiden community of dependencies and co-changes) and `name_tfidf`; kept per repository only if grouped cross-validation ranks the right package better |
+
+Measured on Tika (commit 697d7c0), the same settings for both versions (HiGHS, 20 s per solve, fixed
+affinity), the simulation's prediction before verification:
+
+| Measure (Tika) | 0.21.1 | 0.22.0 |
+|---|---|---|
+| God component (15 at this commit): recommended plan removes the smell | 7 | 12 |
+| God component: removes it without any new smell | 2 | 4 |
+| God component: sum of the recommended plans' scores | 6.38 | 7.97 |
+| Scattered functionality (25 at this commit): groups with a verifiable plan (tier A) | 5 | 6 |
+| Scattered functionality: scattering methods the recommended plans fix | 19 | 21 |
+| Hub-like class (8): groups with a verifiable plan | 3 | 3 |
+| Groups with a plan that also have a structurally different acceptable fallback (god, hub, scattered) | 18 of 23 | 19 of 24 |
+| The same for 20 cycle, unstable and hub-like package groups | 11 of 18 | 12 of 18 |
+| Learned affinity on held-out packages: top-1 / MRR | 0.745 / 0.854 | 0.770 / 0.870 |
+
+Cycle and unstable-dependency recommendations are the same as before (their planners are unchanged; the
+`different` plans only add fallbacks). Role interfaces apply to one of Tika's eight hub-like classes
+(AutoDetectParser): most clients of the others construct the hub or use its static members, which no interface
+can replace.
+
+The delegate was checked on Tika's real sources (`dsarp verify --build none`, compiler only). An earlier, looser
+version of the rule gave 7 scattered-functionality groups a plan with a delegate; all 14 of their steps compiled
+and every measured result equalled the simulation, but that check also showed what the simulation had not
+counted: a delegate whose signature names two concern packages still scatters, moving a body into a core class
+(MediaType) closed class cycles, and moving it into `tika.io` closed a package cycle (the plan was rejected as
+"made worse"). The final rule excludes all three, which leaves 11 methods that can be delegated cleanly on
+Tika; the three in the recommended plans are among the ones that compiled. The same check found that javac
+reports "TikaInputStream cannot be converted to java.io.InputStream" wherever the library that TikaInputStream
+extends is missing (785 times on the original code); such an error is now not counted as new when the code that
+causes it moves to another file (`verify/compile.py`).
+
+The ranking and the failure-aware fallbacks take effect during verification. The ranking turns itself on once
+enough verified plans are logged: from the second verification of a repository (for example in `dsarp loop`), or
+at once with `--rank-from` pointing at repositories that were verified before (`verify/ranking.json` says whether
+it was used and why).
+
 ### Supported detector output
 
 * **Arcan**: `smell-characteristics.csv`, `smell-affects.csv`, `component-metrics.csv`.

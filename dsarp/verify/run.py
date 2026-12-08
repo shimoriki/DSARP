@@ -53,7 +53,8 @@ class Verifier:
                  max_api_breaks: int | None = -1, compat: str | None = None, allow_untested: bool = False,
                  shard: tuple[int, int] | None = None, allow_partial_baseline: bool = False,
                  out_name: str = "verify", plans_file: str | Path | None = None, learn: bool = True,
-                 measure_api: bool = True, step_patches: bool = True, control_runs: bool = True):
+                 measure_api: bool = True, step_patches: bool = True, control_runs: bool = True,
+                 ranking: str = "auto", rank_from: list[str] | None = None):
         self.results, self.repo = Path(results), Path(repo)
         self.measure_api, self.step_patches = measure_api, step_patches
         self.vdir = self.results / out_name                 # verify/ (placebo: placebo/)
@@ -78,6 +79,11 @@ class Verifier:
         self.shard = shard                                # (i, n): verify every n-th group starting at i
         self.tag = f"-shard{shard[0]}of{shard[1]}" if shard else ""
         self.lessons = Lessons(self.results / "lessons", self.tag)
+        if ranking not in ("auto", "never"):
+            raise ValueError("ranking must be auto or never")
+        self.ranking_mode, self.rank_from = ranking, list(rank_from or [])
+        self.ranker, self.ranking_info, self._ranked_on = None, {}, -1
+        self._train_ranker()
         self.detector_cmds = detector_cmds or {}
         self.model = ProgramModel(self.results / "model")
         self.meta = json.loads((self.results / "model" / "model.json").read_text())
@@ -98,6 +104,22 @@ class Verifier:
         self.packages = set(self.model.types["package"].dropna())
         self.symbols = {t.rsplit(".", 1)[-1].split("$")[-1] for t in self.model.types["type"]} | \
             set(self.model.members["name"]) | {t.rsplit(".", 1)[-1] for t in self.model.types["package"].dropna()}
+
+    def _train_ranker(self) -> None:
+        """(Re)train the fallback ranking on every verified plan logged so far (see :mod:`.ranking`)."""
+        if self.ranking_mode == "never":
+            self.ranking_info = {"used": False, "why": "switched off (--ranking never)"}
+            return
+        from .ranking import AcceptanceRanker, examples_from
+        ex = self.lessons.ranking_examples() + examples_from([f for f in self.rank_from
+                                                              if Path(f).resolve() != self.results.resolve()])
+        if len(ex) == self._ranked_on:
+            return
+        self._ranked_on = len(ex)
+        self.ranker, self.ranking_info = AcceptanceRanker.train(ex)
+        if self.ranker is not None:
+            self.log(f"fallback ranking: learnt from {len(ex)} verified plans (cross-validated AUC "
+                     f"{self.ranking_info['cv_auc']})")
 
     # ------------------------------------------------------------------ baseline
 
@@ -478,6 +500,10 @@ class Verifier:
         rec["level"] = evidence_level(rec)
         if self.learn:
             self.lessons.learn(rec, kept_ops if rec.get("kept") else [], rec.get("dropped_operations") or [])
+            from .ranking import plan_features
+            if self.ranker is not None:
+                rec["predicted_acceptance"] = self.ranker.predict(plan)
+            self.lessons.log_ranking(rec, plan_features(plan))
         (out / "verification.json").write_text(json.dumps(rec, indent=1, default=str))
         return rec
 
@@ -553,10 +579,18 @@ class Verifier:
         for old in (self.vdir / g["group_id"]).glob("try_*"):
             shutil.rmtree(old, ignore_errors=True)
         tried = []
-        for i, plan in enumerate(ranked[:1 + FALLBACK_PLANS]):
+        order = []
+        todo = list(ranked)
+        while todo and len(tried) < 1 + FALLBACK_PLANS:
+            # the recommended plan first; then the fallback that avoids what failed so far (see next_fallback)
+            plan = todo.pop(0) if not tried else todo.pop(next_fallback(todo, tried, order, self.ranker))
+            i = len(tried)
             r = self.verify_plan(g, plan, sub=None if i == 0 else f"try_{plan['name']}")
             r["score"] = plan.get("score")
+            if self.ranker is not None:
+                r["predicted_acceptance"] = self.ranker.predict(plan)
             tried.append(r)
+            order.append(plan)
             if _complete(r):
                 break
         best = max(range(len(tried)), key=lambda i: (_quality(tried[i]), -i))
@@ -598,7 +632,9 @@ class Verifier:
         todo = todo[:groups] if groups else todo
         if self.shard:
             todo = todo[self.shard[0]::self.shard[1]]
-        for g in todo:
+        for k, g in enumerate(todo):
+            if k and k % RETRAIN_EVERY == 0:
+                self._train_ranker()
             rec = self.verify_group(g)
             rec["plans_sha256"] = self.plans_sha
             from ..freeze import is_frozen
@@ -616,6 +652,10 @@ class Verifier:
                      + f"; status {rec['status']}" + (" (accepted fix)" if rec.get("accepted") else "")
                      + f" [{rec['seconds']:.0f} s]")
             out.append(rec)
+        self.vdir.mkdir(parents=True, exist_ok=True)
+        (self.vdir / f"ranking{self.tag}.json").write_text(json.dumps(
+            {**self.ranking_info, **({"model": self.ranker.as_dict()} if self.ranker is not None else {})},
+            indent=1, default=str))
         if self.shard:          # the shards are merged afterwards (dsarp verify --merge)
             (self.vdir / f"verification{self.tag}.json").write_text(json.dumps(out, indent=1, default=str))
             return out
@@ -648,6 +688,37 @@ def merge_shards(results: str | Path) -> list[dict]:
 
 
 FALLBACK_PLANS = 3       # further plans verified when the recommended one does not fully work
+NEAR_COPY = 0.8          # a fallback sharing this share of its steps with a failed plan is tried last
+RETRAIN_EVERY = 10       # groups between retraining the fallback ranking on the plans verified so far
+
+
+def _keys(ops: list[dict]) -> set[str]:
+    from ..lessons import step_key
+    return {step_key(o) for o in ops or []}
+
+
+def next_fallback(todo: list[dict], tried: list[dict], plans_tried: list[dict], ranker=None) -> int:
+    """Index in ``todo`` of the next plan to verify after the plans ``plans_tried`` (results ``tried``) did not
+    fully work. The planner's order (most detector smells removed, then score) stays the base; on top of it:
+
+    1. a plan that contains a step the compiler rejected in an earlier try (delta debugging dropped it) comes
+       after the plans that do not;
+    2. a plan that is a near copy of a failed plan (``NEAR_COPY`` of its steps the same, Jaccard) comes after
+       the others, as it would most likely fail for the same reason;
+    3. among the rest, with a ranking model trained on earlier verifications (``ranker``), the plan with the
+       higher predicted chance of being accepted comes first.
+    """
+    bad = set()
+    for r in tried:
+        bad |= _keys(r.get("dropped_operations") or [])
+    failed = [_keys(p.get("operations")) for p, r in zip(plans_tried, tried) if not r.get("accepted")]
+
+    def key(i):
+        k = _keys(todo[i].get("operations"))
+        near = any(len(k & f) / max(1, len(k | f)) >= NEAR_COPY for f in failed)
+        p = ranker.predict(todo[i]) if ranker is not None else None
+        return (bool(k & bad), near, -(p if p is not None else 0.0), i)
+    return min(range(len(todo)), key=key)
 
 
 def _acceptable(p: dict) -> bool:

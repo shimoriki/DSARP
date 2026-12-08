@@ -79,6 +79,31 @@ def _key(*parts: str) -> str:
     return "|".join(parts)
 
 
+DIFFERENT_SHARE = 0.5     # a "different" plan keeps at most this share of the reference plan's changes
+
+
+def different(chosen: list[str], share: float = DIFFERENT_SHARE) -> dict | None:
+    """A distance cut: at most ``share`` of the changes ``chosen`` (rounded down) may be chosen again. The
+    ``alternative`` plans only exclude the exact same set of changes, so they often differ in a single step and
+    fail verification for the same reason; a plan behind this cut changes at least half of the steps (solution
+    diversity by a Hamming-distance constraint). None when the reference has fewer than two changes."""
+    if not chosen or len(chosen) < 2:
+        return None
+    return {"vars": list(chosen), "max_shared": int(len(chosen) * share)}
+
+
+def diversity_cut(m, chosen) -> None:
+    """``chosen``: a list of variables (not all of them again) or ``different``'s dict (at most k of them)."""
+    if not chosen:
+        return
+    if isinstance(chosen, dict):
+        vs = [v for v in chosen["vars"] if m.has(v)]
+        if vs:
+            m.add({v: 1 for v in vs}, ub=chosen["max_shared"], name="distance cut")
+        return
+    m.add({v: 1 for v in chosen if m.has(v)}, ub=len(chosen) - 1, name="diversity cut")
+
+
 class PlanModel:
     """Builds the linear model for one group; :meth:`solve` adds plan-specific limits."""
 
@@ -265,6 +290,8 @@ class PlanModel:
         3. ``least_change``: smell removed completely at least cost (only if
            ``most_removed`` shows that this is possible);
         4. ``alternative``: next-best plan with the same remaining smell;
+           ``different``: the best plan that keeps at most half of the changes of plan 2 or 3 (a
+           distance cut, :func:`different`): a fallback that does not fail for the same reason;
         5. ``budget_50`` / ``budget_25``: least remaining smell for a share
            of the cost of plan 2 (epsilon-constraint).
         """
@@ -289,6 +316,11 @@ class PlanModel:
                 break
             out.append(alt)
             seen.append(self._change_vars(alt))
+        diff = different(self._change_vars(reference))
+        if diff is not None:                      # a structurally different plan: a fallback for verification
+            p = self._solve("different", time_limit, backend, forbid=[diff])
+            if p.status in ("optimal", "feasible") and p.operations and not any(_same(p, q) for q in out):
+                out.append(p)
         for frac in budgets:
             budget = reference.change_cost * frac
             if budget <= 0:
@@ -365,8 +397,7 @@ class PlanModel:
                 obj[v] = obj.get(v, 0) + c
             m.minimize(obj)
         for chosen in forbid or []:
-            if chosen:
-                m.add({v: 1 for v in chosen if m.has(v)}, ub=len(chosen) - 1, name="diversity cut")
+            diversity_cut(m, chosen)
 
     def _solve_lazy(self, m, cost, back, budget, max_remaining, full, forbid, backend, time_limit,
                     max_rounds: int = 40):

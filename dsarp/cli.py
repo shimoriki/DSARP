@@ -266,18 +266,25 @@ def _cmd_learn(args: argparse.Namespace) -> int:
         df = af.build_dataset(rf, moves, repo=meta["repo"], max_classes=args.max_classes)
         df.to_csv(out / "dataset.csv", index=False)
         frames.append(df)
-        model = af.fit(df)
-        model.evaluation = af.evaluate(df)
+        feats, sel = af.select_features(df)
+        model = af.fit(df, features=feats)
+        model.evaluation = sel["extended"] if sel.get("chosen") == "extended" else sel["base"]
+        model.evaluation["feature_selection"] = {
+            k: {"top1": v["learned"]["top1"], "mrr": v["learned"]["mrr"]} for k, v in sel.items() if isinstance(v, dict)}
+        model.evaluation["feature_selection"]["chosen"] = sel.get("chosen", "base")
         model.save(out / "affinity.json")
         ev = model.evaluation
         print(f"{d.name}: {0 if moves is None else len(moves)} moves in history, {df['query'].nunique()} examples; "
               f"top-1 learned {ev['learned']['top1']} vs fixed weights {ev['fixed_weights']['top1']} "
-              f"(moves: {ev['learned'].get('move_top1')} vs {ev['fixed_weights'].get('move_top1')})")
+              f"(moves: {ev['learned'].get('move_top1')} vs {ev['fixed_weights'].get('move_top1')}); "
+              f"features: {sel.get('chosen', 'base')} set")
         print(f"  written: {out / 'affinity.json'}")
     if len(frames) > 1:
         allf = pd.concat(frames, ignore_index=True)
-        pooled = af.fit(allf)
-        pooled.evaluation = {"leave_one_repository_out": af.evaluate_leave_one_repo_out(allf)}
+        feats, sel = af.select_features(allf)
+        pooled = af.fit(allf, features=feats)
+        pooled.evaluation = {"leave_one_repository_out": af.evaluate_leave_one_repo_out(allf, feats),
+                             "features": sel.get("chosen", "base")}
         out = Path(args.pooled_out)
         pooled.save(out)
         for repo, ev in pooled.evaluation["leave_one_repository_out"].items():
@@ -529,7 +536,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                      allow_partial_baseline=args.allow_partial_baseline,
                      run_tests=not args.no_tests, max_compiles=args.max_compiles, detector_cmds=cmds,
                      measure_api=not args.no_api_measure, step_patches=not args.no_step_patches,
-                     control_runs=not args.no_control_runs)
+                     control_runs=not args.no_control_runs, ranking=args.ranking,
+                     rank_from=args.rank_from or [])
         v.run(args.groups, set(args.group) if args.group else None)
         print(f"  written: {d / 'verify'}")
     return 0
@@ -977,6 +985,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="do not run the failing tests on the unchanged code to check that the change broke them")
     ve.add_argument("--no-step-patches", action="store_true", help="do not write one patch per step for accepted "
                     "fixes")
+    ve.add_argument("--ranking", choices=["auto", "never"], default="auto", help="order the fallback plans by a "
+                    "model of acceptance learnt from earlier verifications, when it predicts better than chance on "
+                    "held-out groups (auto, default); never: the planner's order")
+    ve.add_argument("--rank-from", action="append", help="another result folder whose verified plans the fallback "
+                    "ranking also learns from (repeatable; e.g. other repositories)")
     ve.add_argument("--max-compiles", type=int, default=30, help="compiler runs for delta debugging per plan")
     ve.add_argument("--memory", default="4g")
     ve.add_argument("--classpath", default="", help="jars of the external libraries (fewer baseline errors)")

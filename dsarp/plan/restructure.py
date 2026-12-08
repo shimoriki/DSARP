@@ -46,7 +46,7 @@ from .extra import (FC_LCC, FC_MIN_TYPES, GOD_CLASSES, ExtraFacts, extra, fc_pre
                     scattered_test_members)
 from .facts import (EDGE_COST, FIT_RATIO, MIN_FIT, NEW_EDGE_COST, RepoFacts, current_package_pairs, move_cost,
                     tokens)
-from .generator import Plan
+from .generator import Plan, different, diversity_cut
 
 
 GENERIC = {"impl", "util", "utils", "abstract", "base", "default", "helper", "helpers", "test", "tests", "java",
@@ -207,8 +207,7 @@ def _solve_variants(build, gid: str, time_limit: float, backend: str, ops_of, na
                 if changes:
                     m.add(changes, ub=budget, name="budget")
         for chosen in forbid or []:
-            if chosen:
-                m.add({v: 1 for v in chosen if m.has(v)}, ub=len(chosen) - 1, name="diversity cut")
+            diversity_cut(m, chosen)
         s0 = time.time()
         sol = slv.solve(m, backend=backend, time_limit=max(time_limit, 1.0))
         if not sol.ok:
@@ -232,6 +231,11 @@ def _solve_variants(build, gid: str, time_limit: float, backend: str, ops_of, na
     alt, _ = run("alternative", forbid=[ref_chosen], max_remaining=ref.remaining)
     if alt.status in ("optimal", "feasible") and alt.operations and all(_key(alt) != _key(p) for p in out):
         out.append(alt)
+    diff = different(ref_chosen)
+    if diff is not None:                          # structurally different (at most half of the same changes)
+        dp, _ = run("different", forbid=[diff])
+        if dp.status in ("optimal", "feasible") and dp.operations and all(_key(dp) != _key(p) for p in out):
+            out.append(dp)
     if ref.change_cost > 0:
         bud, _ = run("budget_50", budget=ref.change_cost * 0.5)
         if bud.status in ("optimal", "feasible") and bud.operations and all(_key(bud) != _key(p) for p in out):

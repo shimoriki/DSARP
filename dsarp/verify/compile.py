@@ -62,6 +62,9 @@ def _normalise(msg: str, back: dict[str, str]) -> str:
 _SYMBOL = re.compile(r"symbol:\s+(?:class|interface|enum|variable|method|static)\s+([\w$]+)")
 
 
+LIB_TYPE_ERRORS = 3
+
+
 def new_errors(before: pd.DataFrame, after: pd.DataFrame, moved_files: dict[str, str] | None = None,
                renamed: dict[str, str] | None = None, repo_symbols: set[str] | None = None,
                plan_types: set[str] | None = None, repo_packages: set[str] | None = None,
@@ -81,7 +84,9 @@ def new_errors(before: pd.DataFrame, after: pd.DataFrame, moved_files: dict[str,
     unresolved name that the file imports from a library package is ignored
     too: without the library javac may have resolved the name to a class of
     the same package before the move, and cannot after it. In a file that misses a library package,
-    "exception is never thrown" is ignored as well (the library's ``throws`` clauses are unknown)."""
+    "exception is never thrown" is ignored as well (the library's ``throws`` clauses are unknown). An
+    "incompatible types: X cannot be converted to Y" that the original code already has at least
+    ``LIB_TYPE_ERRORS`` times (X extends a class of a missing library) is ignored in any file."""
     lib_imports: dict[str, set[str]] = {}
 
     def library_import(file: str, name: str) -> bool:
@@ -111,6 +116,11 @@ def new_errors(before: pd.DataFrame, after: pd.DataFrame, moved_files: dict[str,
     back_file = {v: k for k, v in (moved_files or {}).items()}
     back_name = {v: k for k, v in (renamed or {}).items()}
     key_b = Counter(zip(before["file"], before["code"], before["message"]))
+    # a type whose super class comes from a missing library cannot be converted to its library super types
+    # anywhere ("TikaInputStream cannot be converted to java.io.InputStream"): the same error, already reported
+    # LIB_TYPE_ERRORS times or more on the original code, is not new when code that uses the type moves to
+    # another file
+    any_file = Counter(zip(before["code"], before["message"]))
     rows = []
     seen: Counter = Counter()
     dup_before = set(before.loc[before["code"] == "compiler.err.duplicate.class", "message"])
@@ -125,6 +135,9 @@ def new_errors(before: pd.DataFrame, after: pd.DataFrame, moved_files: dict[str,
             if m and m.group(1) not in repo_packages:
                 continue                  # a library package (e.g. an import copied into a new interface)
         if r.code == "compiler.err.except.never.thrown.in.try" and r.file in lib_missing:
+            continue
+        if r.code == "compiler.err.prob.found.req" and any_file[(r.code, r.message)] >= LIB_TYPE_ERRORS \
+                and "cannot be converted to" in r.message:
             continue
         if repo_symbols is not None and r.code.startswith("compiler.err.cant.resolve"):
             m = _SYMBOL.search(r.message)
