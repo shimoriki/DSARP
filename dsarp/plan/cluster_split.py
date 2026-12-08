@@ -43,6 +43,15 @@ package re-modularization of Bavota et al., EMSE 2013):
 Plans ``cluster_*``; when no split without a new cycle exists, ``cluster_open_*`` allows them at a
 cost, and the simulation reports the new cycles like for every other plan. The simulation, the
 checks and the score decide between these plans and the unit-based ones.
+
+Two more clusterings of the same atoms (0.22), each solved only when its clusters differ from the ones
+already solved, give more candidate plans; nothing else changes:
+
+* ``cluster_leiden_*``: Leiden instead of Louvain (Traag, Waltman and van Eck, Sci. Rep. 2019). Louvain can
+  return a community whose classes are not connected to each other; moved together into a new package they
+  have no reason to be there. Leiden's communities are always connected.
+* ``cluster_named_*``: Leiden on the atom graph plus name-similarity edges (:func:`with_names`): classes whose
+  names share rare words (TF-IDF) are about the same concept even when they do not call each other.
 """
 
 from __future__ import annotations
@@ -65,6 +74,11 @@ OPEN_CYCLE_COST = 20.0
 RESOLUTIONS = (1.0, 2.0, 4.0, 8.0)
 FC_COST = 1.0                 # per unit of 5 * sets - types + 1 above Designite's feature-concentration limit
 COHESIVE_COST = 6.0           # the same, for the variant that puts cohesion before fewer moves
+NAME_WEIGHT = 2.0             # name-similarity edge at similarity 1 (a relation counts 2)
+NAME_MIN_SIM = 0.35           # TF-IDF cosine of the class-name words
+NAME_MIN_PAIRS = 3            # fewer similar pairs: no named clustering
+COMMON_WORD_SHARE = 0.5       # a word in more than half of the package's classes is left out
+MAX_WORD_GROUP = 60           # a word shared by more atoms is too general to pair them
 
 
 # ------------------------------------------------------------------------ atoms and clusters
@@ -142,8 +156,26 @@ def atom_graph(rf: RepoFacts, ats: list[dict]) -> tuple[nx.Graph, Counter]:
     return g, directed
 
 
-def clusters(g: nx.Graph, ats: list[dict], cap: int = CLUSTER_CAP) -> list[list[int]]:
-    """Louvain communities of the movable atoms, re-split above ``cap`` types; fixed atoms alone."""
+def communities(g: nx.Graph, resolution: float, method: str = "louvain") -> list[set]:
+    """Communities of ``g`` (fixed seed). ``leiden``: Leiden (Traag, Waltman and van Eck, Sci. Rep. 2019), whose
+    communities are always connected; where networkx has no Leiden, Louvain's communities split into their
+    connected parts, which gives the same guarantee."""
+    if method == "leiden":
+        if hasattr(nx.community, "leiden_communities"):
+            try:
+                return [set(c) for c in nx.community.leiden_communities(
+                    g, weight="weight", resolution=resolution, metric="modularity", seed=0)]
+            except (NotImplementedError, TypeError, ValueError):
+                pass
+        out = []
+        for c in nx.community.louvain_communities(g, weight="weight", resolution=resolution, seed=0):
+            out += [set(p) for p in nx.connected_components(g.subgraph(c))]
+        return out
+    return [set(c) for c in nx.community.louvain_communities(g, weight="weight", resolution=resolution, seed=0)]
+
+
+def clusters(g: nx.Graph, ats: list[dict], cap: int = CLUSTER_CAP, method: str = "louvain") -> list[list[int]]:
+    """Communities (Louvain or Leiden) of the movable atoms, re-split above ``cap`` types; fixed atoms alone."""
     movable = [i for i, a in enumerate(ats) if not a["fixed"]]
     out = [[i] for i, a in enumerate(ats) if a["fixed"]]
 
@@ -159,14 +191,69 @@ def clusters(g: nx.Graph, ats: list[dict], cap: int = CLUSTER_CAP) -> list[list[
             out.append(nodes)
             continue
         sub = g.subgraph(nodes)
-        comms = nx.community.louvain_communities(sub, weight="weight", resolution=RESOLUTIONS[level], seed=0)
-        comms = [sorted(c) for c in comms]
+        comms = [sorted(c) for c in communities(sub, RESOLUTIONS[level], method)]
         if len(comms) == 1:
             todo.append((nodes, level + 1))
             continue
         for c in comms:
             todo.append((c, level + 1 if size(c) > cap else level))
     return sorted(out, key=lambda c: (min(c), len(c)))
+
+
+def _partition(cls: list[list[int]]) -> frozenset:
+    return frozenset(frozenset(c) for c in cls)
+
+
+def name_words(ats: list[dict]) -> list[Counter]:
+    """Words of each atom's class name (CamelCase split, as for the affinity), without the words that most
+    classes of the package share (they say nothing about which classes belong together)."""
+    from .facts import tokens
+    words = [Counter(tokens(a["class"].rsplit(".", 1)[-1])) for a in ats]
+    df = Counter(w for ws in words for w in ws)
+    common = {w for w, n in df.items() if n > COMMON_WORD_SHARE * max(1, len(ats))}
+    return [Counter({w: n for w, n in ws.items() if w not in common}) for ws in words]
+
+
+def with_names(g: nx.Graph, ats: list[dict]) -> nx.Graph | None:
+    """The atom graph plus name-similarity edges: two atoms whose class names share words (TF-IDF cosine at least
+    ``NAME_MIN_SIM``) get an edge of weight ``NAME_WEIGHT`` x similarity, comparable to a relation (2). Structure
+    and co-change stay in the graph: names only join classes that are about the same concept (structural and
+    lexical information together recover the modules developers intend best: Garcia et al., ASE 2013; Bavota et
+    al., EMSE 2014). None when fewer than ``NAME_MIN_PAIRS`` pairs are similar."""
+    words = name_words(ats)
+    n = len(ats)
+    df = Counter(w for ws in words for w in ws)
+    idf = {w: math.log((1 + n) / (1 + k)) + 1.0 for w, k in df.items()}
+    vec = [{w: c * idf[w] for w, c in ws.items()} for ws in words]
+    norm = [math.sqrt(sum(v * v for v in x.values())) for x in vec]
+    by_word: dict[str, list[int]] = defaultdict(list)
+    for i, ws in enumerate(words):
+        if ats[i]["fixed"]:
+            continue
+        for w in ws:
+            by_word[w].append(i)
+    pairs = {}
+    for w, idx in by_word.items():
+        if len(idx) > MAX_WORD_GROUP:
+            continue
+        for x in range(len(idx)):
+            for y in range(x + 1, len(idx)):
+                a, b = idx[x], idx[y]
+                if (a, b) in pairs or not norm[a] or not norm[b]:
+                    continue
+                sim = sum(v * vec[b].get(k, 0.0) for k, v in vec[a].items()) / (norm[a] * norm[b])
+                pairs[(a, b)] = sim
+    pairs = {k: v for k, v in pairs.items() if v >= NAME_MIN_SIM}
+    if len(pairs) < NAME_MIN_PAIRS:
+        return None
+    h = g.copy()
+    for (a, b), sim in pairs.items():
+        w = NAME_WEIGHT * sim
+        if h.has_edge(a, b):
+            h[a][b]["weight"] += w
+        else:
+            h.add_edge(a, b, weight=w)
+    return h
 
 
 def cycle_packages(rf: RepoFacts, pkg: str) -> set[str]:
@@ -195,218 +282,244 @@ def cluster_split(rf: RepoFacts, gid: str, pkg: str, time_limit: float = 60.0, b
     if n_types <= GOD_CLASSES or not ats:
         return [], {"skipped": f"{pkg} has {n_types} types (limit {GOD_CLASSES})"}
     g, directed = atom_graph(rf, ats)
-    cls = clusters(g, ats)
-    of_atom = {i: k for k, c in enumerate(cls) for i in c}
-    size = [sum(ats[i]["size"] for i in c) for c in cls]
-    fixed = [any(ats[i]["fixed"] for i in c) for c in cls]
-    prod = [any(ats[i]["prod"] for i in c) for c in cls]
-    movable_types = sum(s for s, f in zip(size, fixed) if not f)
-    k = min(max_parts, max(1, math.ceil((n_types - GOD_CLASSES) / GOD_CLASSES)))
-    if movable_types == 0:
-        return [], {"skipped": f"no class of {pkg} may move"}
-    parts = [pkg] + [f"#{j}" for j in range(1, k + 1)]
-    cdeps: Counter = Counter()
-    for (a, b), w in directed.items():
-        ca, cb = of_atom[a], of_atom[b]
-        if ca != cb:
-            cdeps[(ca, cb)] += w
-    cut_w: Counter = Counter()
-    for (a, b), w in cdeps.items():
-        cut_w[tuple(sorted((a, b)))] += w
-    # dependencies between the clusters and the other packages of the package cycle
-    cyc = cycle_packages(rf, pkg)
-    owner = {t: of_atom[i] for i, a in enumerate(ats) for t in a["types"]}
-    uses_cycle, used_by_cycle = set(), set()
-    for (s, t) in rf.edges:
-        if s in owner and rf.package.get(t) in cyc:
-            uses_cycle.add(owner[s])
-        if t in owner and rf.package.get(s) in cyc:
-            used_by_cycle.add(owner[t])
-    # related sets per cluster and how many join when two clusters share a part
-    xf_rel = defaultdict(set)
-    for pr in xf.rel_pairs:
-        x_, y_ = tuple(pr)
-        if x_ in owner and y_ in owner:
-            xf_rel[x_].add(y_)
-            xf_rel[y_].add(x_)
 
-    def n_sets(types):
-        sub = nx.Graph()
-        sub.add_nodes_from(types)
-        ts_ = set(types)
-        for t in types:
-            for u in xf_rel.get(t, ()):
-                if u in ts_:
-                    sub.add_edge(t, u)
-        return nx.number_connected_components(sub)
+    def split_with(cls, tag):
+        of_atom = {i: k for k, c in enumerate(cls) for i in c}
+        size = [sum(ats[i]["size"] for i in c) for c in cls]
+        fixed = [any(ats[i]["fixed"] for i in c) for c in cls]
+        prod = [any(ats[i]["prod"] for i in c) for c in cls]
+        movable_types = sum(s for s, f in zip(size, fixed) if not f)
+        k = min(max_parts, max(1, math.ceil((n_types - GOD_CLASSES) / GOD_CLASSES)))
+        if movable_types == 0:
+            return [], {"skipped": f"no class of {pkg} may move"}
+        parts = [pkg] + [f"#{j}" for j in range(1, k + 1)]
+        cdeps: Counter = Counter()
+        for (a, b), w in directed.items():
+            ca, cb = of_atom[a], of_atom[b]
+            if ca != cb:
+                cdeps[(ca, cb)] += w
+        cut_w: Counter = Counter()
+        for (a, b), w in cdeps.items():
+            cut_w[tuple(sorted((a, b)))] += w
+        # dependencies between the clusters and the other packages of the package cycle
+        cyc = cycle_packages(rf, pkg)
+        owner = {t: of_atom[i] for i, a in enumerate(ats) for t in a["types"]}
+        uses_cycle, used_by_cycle = set(), set()
+        for (s, t) in rf.edges:
+            if s in owner and rf.package.get(t) in cyc:
+                uses_cycle.add(owner[s])
+            if t in owner and rf.package.get(s) in cyc:
+                used_by_cycle.add(owner[t])
+        # related sets per cluster and how many join when two clusters share a part
+        xf_rel = defaultdict(set)
+        for pr in xf.rel_pairs:
+            x_, y_ = tuple(pr)
+            if x_ in owner and y_ in owner:
+                xf_rel[x_].add(y_)
+                xf_rel[y_].add(x_)
 
-    ctypes = [[t for i in c for t in ats[i]["types"]] for c in cls]
-    ksets = [n_sets(ts) for ts in ctypes]
-    merge = {}
-    for t, us in xf_rel.items():
-        for u in us:
-            a, c = owner[t], owner[u]
-            if a < c and (a, c) not in merge:
-                merge[(a, c)] = ksets[a] + ksets[c] - n_sets(ctypes[a] + ctypes[c])
-    merge = {k_: v for k_, v in merge.items() if v > 0}
-    k_now = n_sets([t for ts in ctypes for t in ts])
-    fc_now = fc_present(n_types, k_now)
-    info = {"types": n_types, "limit": GOD_CLASSES, "atoms": len(ats), "clusters": len(cls),
-            "feature_concentration_today": fc_now,
-            "movable_types": movable_types, "new_parts": k, "package_cycle": len(cyc)}
+        def n_sets(types):
+            sub = nx.Graph()
+            sub.add_nodes_from(types)
+            ts_ = set(types)
+            for t in types:
+                for u in xf_rel.get(t, ()):
+                    if u in ts_:
+                        sub.add_edge(t, u)
+            return nx.number_connected_components(sub)
 
-    def build(open_cycles: bool, fc_cost: float = FC_COST):
-        def b():
-            m = slv.LinearModel()
-            cost, back, meta = {}, {}, {"moves": {}}
-            for a in range(len(cls)):
-                opts = [pkg] if fixed[a] else parts
-                vs = [m.binary(f"x|{a}|{p}") for p in opts]
-                m.add({v: 1 for v in vs}, lb=1, ub=1)
-                for p in opts[1:]:
-                    v = f"x|{a}|{p}"
-                    members = [ats[i] for i in cls[a]]
-                    cost[v] = round(sum(split_cost(rf, x["class"]) for x in members if x["prod"])
-                                    + 0.3 * sum(len(x["tests"]) for x in members), 3)
-                    meta["moves"][v] = (a, p)
-            over = m.var("over", 0, n_types)
-            back[over] = 1.0
-            m.add({**{f"x|{a}|{pkg}": size[a] for a in range(len(cls))}, over: -1}, ub=GOD_CLASSES)
-            for p in parts[1:]:
-                terms = {f"x|{a}|{p}": size[a] for a in range(len(cls)) if m.has(f"x|{a}|{p}")}
-                if terms:
-                    m.add(terms, ub=GOD_CLASSES, name=f"size {p}")
-                used = m.binary(f"used|{p}")
-                cost[used] = NEW_PACKAGE_COST
+        ctypes = [[t for i in c for t in ats[i]["types"]] for c in cls]
+        ksets = [n_sets(ts) for ts in ctypes]
+        merge = {}
+        for t, us in xf_rel.items():
+            for u in us:
+                a, c = owner[t], owner[u]
+                if a < c and (a, c) not in merge:
+                    merge[(a, c)] = ksets[a] + ksets[c] - n_sets(ctypes[a] + ctypes[c])
+        merge = {k_: v for k_, v in merge.items() if v > 0}
+        k_now = n_sets([t for ts in ctypes for t in ts])
+        fc_now = fc_present(n_types, k_now)
+        info = {"types": n_types, "limit": GOD_CLASSES, "atoms": len(ats), "clusters": len(cls),
+                "feature_concentration_today": fc_now,
+                "movable_types": movable_types, "new_parts": k, "package_cycle": len(cyc)}
+
+        def build(open_cycles: bool, fc_cost: float = FC_COST):
+            def b():
+                m = slv.LinearModel()
+                cost, back, meta = {}, {}, {"moves": {}}
                 for a in range(len(cls)):
-                    if m.has(f"x|{a}|{p}"):
-                        m.add({f"x|{a}|{p}": 1, used: -1}, ub=0)
-                        if not prod[a]:              # tests go where the classes they test go
-                            m.add({f"x|{a}|{p}": 1, **{f"x|{c}|{p}": -1 for c in range(len(cls))
-                                                       if prod[c] and m.has(f"x|{c}|{p}")}}, ub=0)
-            for (a, c), w in cut_w.items():
-                cut = m.binary(f"cut|{a}|{c}")
-                cost[cut] = round(CUT_COST * math.log1p(w), 3)
-                for p in parts:
-                    xa, xc = f"x|{a}|{p}", f"x|{c}|{p}"
-                    terms = {cut: 1}
-                    if m.has(xa):
-                        terms[xa] = -1
-                    if m.has(xc):
-                        terms[xc] = terms.get(xc, 0) + 1
-                    m.add(terms, lb=0)
-            # feature concentration of the parts (soft)
-            nmax = n_types + 1
-            for p in parts:
-                xs = {a: f"x|{a}|{p}" for a in range(len(cls)) if m.has(f"x|{a}|{p}")}
-                if not xs:
-                    continue
-                ys = {}
-                for (a, c), w in merge.items():
-                    if a in xs and c in xs:
-                        y = m.binary(f"y|{a}|{c}|{p}")
-                        m.add({y: 1, xs[a]: -1}, ub=0)
-                        m.add({y: 1, xs[c]: -1}, ub=0)
-                        ys[y] = w
-                if p == pkg and fc_now:                    # no worse than today
-                    g_ = m.var("fc_worse", 0, 5 * n_types * n_types)
-                    cost[g_] = fc_cost * 5.0 / n_types
-                    m.add({**{v: n_types * ksets[a] - k_now * size[a] for a, v in xs.items()},
-                           **{y: -n_types * w for y, w in ys.items()}, g_: -1}, ub=0)
-                    continue
-                terms = {v: 5 * ksets[a] - size[a] for a, v in xs.items()}
-                terms.update({y: -5 * w for y, w in ys.items()})
-                small = m.binary(f"small|{p}")              # fewer than FC_MIN_TYPES types: no smell
-                m.add({**{v: size[a] for a, v in xs.items()}, small: nmax}, ub=FC_MIN_TYPES - 1 + nmax)
-                f = m.var(f"fc|{p}", 0, 5 * nmax)
-                cost[f] = fc_cost
-                big_f = 5 * sum(ksets) + 1
-                m.add({**terms, f: -1, small: -big_f}, ub=-1)
-            edges = set()
-            for (a, c) in cdeps:
-                for p in parts:
-                    for q in parts:
-                        if p != q and m.has(f"x|{a}|{p}") and m.has(f"x|{c}|{q}"):
-                            e = f"E|{p}|{q}"
-                            if not m.has(e):
-                                m.binary(e)
-                            edges.add(e)
-                            m.add({e: 1, f"x|{a}|{p}": -1, f"x|{c}|{q}": -1}, lb=-1)
-            for a in range(len(cls)):
+                    opts = [pkg] if fixed[a] else parts
+                    vs = [m.binary(f"x|{a}|{p}") for p in opts]
+                    m.add({v: 1 for v in vs}, lb=1, ub=1)
+                    for p in opts[1:]:
+                        v = f"x|{a}|{p}"
+                        members = [ats[i] for i in cls[a]]
+                        cost[v] = round(sum(split_cost(rf, x["class"]) for x in members if x["prod"])
+                                        + 0.3 * sum(len(x["tests"]) for x in members), 3)
+                        meta["moves"][v] = (a, p)
+                over = m.var("over", 0, n_types)
+                back[over] = 1.0
+                m.add({**{f"x|{a}|{pkg}": size[a] for a in range(len(cls))}, over: -1}, ub=GOD_CLASSES)
                 for p in parts[1:]:
-                    xa = f"x|{a}|{p}"
-                    if not m.has(xa):
+                    terms = {f"x|{a}|{p}": size[a] for a in range(len(cls)) if m.has(f"x|{a}|{p}")}
+                    if terms:
+                        m.add(terms, ub=GOD_CLASSES, name=f"size {p}")
+                    used = m.binary(f"used|{p}")
+                    cost[used] = NEW_PACKAGE_COST
+                    for a in range(len(cls)):
+                        if m.has(f"x|{a}|{p}"):
+                            m.add({f"x|{a}|{p}": 1, used: -1}, ub=0)
+                            if not prod[a]:              # tests go where the classes they test go
+                                m.add({f"x|{a}|{p}": 1, **{f"x|{c}|{p}": -1 for c in range(len(cls))
+                                                           if prod[c] and m.has(f"x|{c}|{p}")}}, ub=0)
+                for (a, c), w in cut_w.items():
+                    cut = m.binary(f"cut|{a}|{c}")
+                    cost[cut] = round(CUT_COST * math.log1p(w), 3)
+                    for p in parts:
+                        xa, xc = f"x|{a}|{p}", f"x|{c}|{p}"
+                        terms = {cut: 1}
+                        if m.has(xa):
+                            terms[xa] = -1
+                        if m.has(xc):
+                            terms[xc] = terms.get(xc, 0) + 1
+                        m.add(terms, lb=0)
+                # feature concentration of the parts (soft)
+                nmax = n_types + 1
+                for p in parts:
+                    xs = {a: f"x|{a}|{p}" for a in range(len(cls)) if m.has(f"x|{a}|{p}")}
+                    if not xs:
                         continue
-                    for e, flag in ((f"E|{p}|{pkg}", a in uses_cycle), (f"E|{pkg}|{p}", a in used_by_cycle)):
-                        if flag:
-                            if not m.has(e):
-                                m.binary(e)
-                            edges.add(e)
-                            m.add({e: 1, xa: -1}, lb=0)
-            big = len(parts) + 1
-            for p in parts:
-                m.var(f"o|{p}", 0, big)
-            for e in sorted(edges):
-                _, p, q = e.split("|")
-                terms = {f"o|{p}": 1, f"o|{q}": -1, e: -big}
-                if open_cycles:
-                    kv = m.binary(f"k|{p}|{q}")
-                    cost[kv] = OPEN_CYCLE_COST
-                    terms[kv] = big
-                m.add(terms, lb=1 - big)
-            return m, cost, back, meta
-        return b
-
-    def ops_of(sol, meta):
-        by_part: dict[str, list[int]] = defaultdict(list)
-        for v, (a, p) in meta["moves"].items():
-            if sol.value(v) > 0.5:
-                by_part[p].append(a)
-        names, taken = {}, set()
-        for n_, p in enumerate(sorted(by_part, key=lambda p: -sum(size[a] for a in by_part[p]))):
-            members = [ats[i]["class"] for a in by_part[p] for i in cls[a] if ats[i]["prod"]]
-            names[p] = name_part(rf, pkg, members, taken, n_ + 1)
-            taken.add(names[p])
-        ops = []
-        for p, cs in by_part.items():
-            to = names[p]
-            prod_atoms = [i for a in cs for i in cls[a] if ats[i]["prod"]]
-            listed = ", ".join(ats[i]["class"].rsplit(".", 1)[-1] for i in prod_atoms[:4]) + \
-                (" ..." if len(prod_atoms) > 4 else "")
-            why = (f"split {pkg} ({n_types} types, limit {GOD_CLASSES}): {listed} depend mostly on each other "
-                   f"(dependency clustering)")
-            first: dict[int, dict] = {}
-            for i in prod_atoms:
-                a = ats[i]
-                op = _move(rf, xf, a["class"], to, None, True, why)
-                if a["tests"]:
-                    op["tests"] = list(a["tests"])
-                else:
-                    op.pop("tests", None)
-                ops.append(op)
-                first[i] = op
-            for a_ in cs:                 # test classes of several classes go with the class they use most
-                for i in cls[a_]:
-                    if ats[i]["prod"]:
+                    ys = {}
+                    for (a, c), w in merge.items():
+                        if a in xs and c in xs:
+                            y = m.binary(f"y|{a}|{c}|{p}")
+                            m.add({y: 1, xs[a]: -1}, ub=0)
+                            m.add({y: 1, xs[c]: -1}, ub=0)
+                            ys[y] = w
+                    if p == pkg and fc_now:                    # no worse than today
+                        g_ = m.var("fc_worse", 0, 5 * n_types * n_types)
+                        cost[g_] = fc_cost * 5.0 / n_types
+                        m.add({**{v: n_types * ksets[a] - k_now * size[a] for a, v in xs.items()},
+                               **{y: -n_types * w for y, w in ys.items()}, g_: -1}, ub=0)
                         continue
-                    used = Counter({j: w for (s, j), w in directed.items() if s == i and j in first})
-                    target = first[used.most_common(1)[0][0]] if used else (ops[-1] if ops else None)
-                    if target is not None:
-                        target.setdefault("tests", []).append(ats[i]["class"])
-        return ops
+                    terms = {v: 5 * ksets[a] - size[a] for a, v in xs.items()}
+                    terms.update({y: -5 * w for y, w in ys.items()})
+                    small = m.binary(f"small|{p}")              # fewer than FC_MIN_TYPES types: no smell
+                    m.add({**{v: size[a] for a, v in xs.items()}, small: nmax}, ub=FC_MIN_TYPES - 1 + nmax)
+                    f = m.var(f"fc|{p}", 0, 5 * nmax)
+                    cost[f] = fc_cost
+                    big_f = 5 * sum(ksets) + 1
+                    m.add({**terms, f: -1, small: -big_f}, ub=-1)
+                edges = set()
+                for (a, c) in cdeps:
+                    for p in parts:
+                        for q in parts:
+                            if p != q and m.has(f"x|{a}|{p}") and m.has(f"x|{c}|{q}"):
+                                e = f"E|{p}|{q}"
+                                if not m.has(e):
+                                    m.binary(e)
+                                edges.add(e)
+                                m.add({e: 1, f"x|{a}|{p}": -1, f"x|{c}|{q}": -1}, lb=-1)
+                for a in range(len(cls)):
+                    for p in parts[1:]:
+                        xa = f"x|{a}|{p}"
+                        if not m.has(xa):
+                            continue
+                        for e, flag in ((f"E|{p}|{pkg}", a in uses_cycle), (f"E|{pkg}|{p}", a in used_by_cycle)):
+                            if flag:
+                                if not m.has(e):
+                                    m.binary(e)
+                                edges.add(e)
+                                m.add({e: 1, xa: -1}, lb=0)
+                big = len(parts) + 1
+                for p in parts:
+                    m.var(f"o|{p}", 0, big)
+                for e in sorted(edges):
+                    _, p, q = e.split("|")
+                    terms = {f"o|{p}": 1, f"o|{q}": -1, e: -big}
+                    if open_cycles:
+                        kv = m.binary(f"k|{p}|{q}")
+                        cost[kv] = OPEN_CYCLE_COST
+                        terms[kv] = big
+                    m.add(terms, lb=1 - big)
+                return m, cost, back, meta
+            return b
 
-    plans = []
-    for prefix, fc_cost in (("cluster_", FC_COST), ("cluster_cohesive_", COHESIVE_COST)):
-        found = _solve_variants(build(False, fc_cost), gid, time_limit, backend, ops_of)
-        for p in found:
-            p.name = prefix + p.name
-        best = found[0] if found else None
-        if best is None or not best.operations or best.remaining > 0:
-            open_ = _solve_variants(build(True, fc_cost), gid, time_limit, backend, ops_of)
-            for p in open_:
-                p.name = prefix + "open_" + p.name
-            found += open_
-        plans += found
+        def ops_of(sol, meta):
+            by_part: dict[str, list[int]] = defaultdict(list)
+            for v, (a, p) in meta["moves"].items():
+                if sol.value(v) > 0.5:
+                    by_part[p].append(a)
+            names, taken = {}, set()
+            for n_, p in enumerate(sorted(by_part, key=lambda p: -sum(size[a] for a in by_part[p]))):
+                members = [ats[i]["class"] for a in by_part[p] for i in cls[a] if ats[i]["prod"]]
+                names[p] = name_part(rf, pkg, members, taken, n_ + 1)
+                taken.add(names[p])
+            ops = []
+            for p, cs in by_part.items():
+                to = names[p]
+                prod_atoms = [i for a in cs for i in cls[a] if ats[i]["prod"]]
+                listed = ", ".join(ats[i]["class"].rsplit(".", 1)[-1] for i in prod_atoms[:4]) + \
+                    (" ..." if len(prod_atoms) > 4 else "")
+                why = (f"split {pkg} ({n_types} types, limit {GOD_CLASSES}): {listed} depend mostly on each other "
+                       f"(dependency clustering)")
+                first: dict[int, dict] = {}
+                for i in prod_atoms:
+                    a = ats[i]
+                    op = _move(rf, xf, a["class"], to, None, True, why)
+                    if a["tests"]:
+                        op["tests"] = list(a["tests"])
+                    else:
+                        op.pop("tests", None)
+                    ops.append(op)
+                    first[i] = op
+                for a_ in cs:                 # test classes of several classes go with the class they use most
+                    for i in cls[a_]:
+                        if ats[i]["prod"]:
+                            continue
+                        used = Counter({j: w for (s, j), w in directed.items() if s == i and j in first})
+                        target = first[used.most_common(1)[0][0]] if used else (ops[-1] if ops else None)
+                        if target is not None:
+                            target.setdefault("tests", []).append(ats[i]["class"])
+            return ops
+
+        plans = []
+        for prefix, fc_cost in ((f"cluster_{tag}", FC_COST), (f"cluster_{tag}cohesive_", COHESIVE_COST)):
+            found = _solve_variants(build(False, fc_cost), gid, time_limit, backend, ops_of)
+            for p in found:
+                p.name = prefix + p.name
+            best = found[0] if found else None
+            if best is None or not best.operations or best.remaining > 0:
+                open_ = _solve_variants(build(True, fc_cost), gid, time_limit, backend, ops_of)
+                for p in open_:
+                    p.name = prefix + "open_" + p.name
+                found += open_
+            plans += found
+        return plans, info
+
+    # the same split on other clusterings of the atoms (Leiden; Leiden with name similarity): extra candidate
+    # plans, each only when its clustering differs from the ones already solved
+    plans, info = split_with(clusters(g, ats), "")
+    if info.get("skipped"):
+        return plans, info
+    seen = [_partition(clusters(g, ats))]
+    variants = {"louvain": {"clusters": info.get("clusters")}}
+    for tag, graph in (("leiden_", g), ("named_", None)):
+        if graph is None:
+            graph = with_names(g, ats)
+            if graph is None:
+                variants["named"] = {"skipped": "names of the classes share too few words"}
+                continue
+        cls_v = clusters(graph, ats, method="leiden")
+        part = _partition(cls_v)
+        if part in seen:
+            variants[tag.rstrip("_")] = {"skipped": "same clusters as an earlier clustering"}
+            continue
+        seen.append(part)
+        more, vinfo = split_with(cls_v, tag)
+        variants[tag.rstrip("_")] = {"clusters": vinfo.get("clusters"), "plans": len(more)}
+        plans += more
+    info = {**info, "clusterings": variants}
     keys = []
     out = []
     for p in plans:

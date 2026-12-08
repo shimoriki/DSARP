@@ -41,6 +41,9 @@ from ..plan.facts import AFFINITY_WEIGHTS, RepoFacts
 from .moves import latest_per_class
 
 FEATURES = ["structural_out", "structural_in", "cochange", "semantic", "package_name", "log_size"]
+# added in 0.22: the class's community (dependencies and co-changes, Leiden) and rarity-weighted name words; kept
+# only where cross-validation on held-out packages shows they rank the right package better (select_features)
+EXTRA_FEATURES = ["community", "name_tfidf"]
 
 
 @dataclass
@@ -122,7 +125,7 @@ def build_dataset(rf: RepoFacts, moves: pd.DataFrame | None = None, repo: str = 
             for pkg in cands:
                 rows.append({"query": qid, "repo": repo, "source": "move", "class": c, "package": pkg,
                              "group": q, "label": int(pkg == q), "hard_negative": int(pkg == p),
-                             "weight": move_weight, **rf.features(c, pkg)})
+                             "weight": move_weight, **rf.features(c, pkg, extra=True)})
     pool = sorted(c for c in rf.prod if c not in moved)
     random.Random(seed).shuffle(pool)
     for c in pool[:max_classes]:
@@ -134,20 +137,22 @@ def build_dataset(rf: RepoFacts, moves: pd.DataFrame | None = None, repo: str = 
         for pkg in [cur] + cands:
             rows.append({"query": qid, "repo": repo, "source": "current", "class": c, "package": pkg,
                          "group": cur, "label": int(pkg == cur), "hard_negative": 0, "weight": 1.0,
-                         **rf.features(c, pkg)})
+                         **rf.features(c, pkg, extra=True)})
     return pd.DataFrame(rows)
 
 
 # ---------------------------------------------------------------- training and evaluation
 
-def fit(df: pd.DataFrame, trained_on: list[str] | None = None, c: float = 1.0) -> AffinityModel:
+def fit(df: pd.DataFrame, trained_on: list[str] | None = None, c: float = 1.0,
+        features: list[str] | None = None) -> AffinityModel:
     from sklearn.linear_model import LogisticRegression
-    x = df[FEATURES].to_numpy(float)
+    features = list(features or FEATURES)
+    x = df[features].to_numpy(float)
     mean, std = x.mean(axis=0), x.std(axis=0)
     std[std == 0] = 1.0
     clf = LogisticRegression(C=c, max_iter=2000, class_weight="balanced")
     clf.fit((x - mean) / std, df["label"].to_numpy(), sample_weight=df["weight"].to_numpy())
-    return AffinityModel(FEATURES, [float(v) for v in clf.coef_[0]], float(clf.intercept_[0]),
+    return AffinityModel(features, [float(v) for v in clf.coef_[0]], float(clf.intercept_[0]),
                          [float(v) for v in mean], [float(v) for v in std],
                          sorted(set(trained_on or df["repo"].unique())), int(df["query"].nunique()))
 
@@ -175,8 +180,9 @@ def ranking_metrics(df: pd.DataFrame, scores: np.ndarray) -> dict:
     return out
 
 
-def evaluate(df: pd.DataFrame, folds: int = 5) -> dict:
+def evaluate(df: pd.DataFrame, folds: int = 5, features: list[str] | None = None) -> dict:
     """Cross-validation grouped by package: learned model vs fixed weights vs structure only."""
+    features = list(features or FEATURES)
     from sklearn.model_selection import GroupKFold
     groups = df["group"].to_numpy()
     n_groups = len(set(groups))
@@ -186,25 +192,40 @@ def evaluate(df: pd.DataFrame, folds: int = 5) -> dict:
         for tr, te in GroupKFold(n_splits=k).split(df, groups=groups):
             if df.iloc[tr]["label"].nunique() < 2:
                 continue
-            m = fit(df.iloc[tr])
-            learned[te] = m.score_matrix(df.iloc[te][FEATURES].to_numpy(float))
+            m = fit(df.iloc[tr], features=features)
+            learned[te] = m.score_matrix(df.iloc[te][features].to_numpy(float))
     x = df[FEATURES]
     structural = ((x["structural_out"] + x["structural_in"]) / 2).to_numpy()
-    return {"folds": k, "learned": ranking_metrics(df, learned),
+    return {"folds": k, "features": features, "learned": ranking_metrics(df, learned),
             "fixed_weights": ranking_metrics(df, baseline_score(df.assign(structural=structural))),
             "structural_only": ranking_metrics(df, structural)}
 
 
-def evaluate_leave_one_repo_out(df: pd.DataFrame) -> dict:
+def select_features(df: pd.DataFrame, folds: int = 5) -> tuple[list[str], dict]:
+    """The feature set for a repository: the six base features, plus ``EXTRA_FEATURES`` only if the grouped
+    cross-validation ranks the right package better with them (higher top-1, MRR not lower; ties keep the base
+    set). Returns the features and both evaluations."""
+    base = evaluate(df, folds, FEATURES)
+    if not all(f in df.columns for f in EXTRA_FEATURES):
+        return list(FEATURES), {"base": base}
+    ext = evaluate(df, folds, FEATURES + EXTRA_FEATURES)
+    b, e = base["learned"], ext["learned"]
+    better = (e.get("top1") or 0) > (b.get("top1") or 0) and (e.get("mrr") or 0) >= (b.get("mrr") or 0)
+    chosen = FEATURES + EXTRA_FEATURES if better else list(FEATURES)
+    return chosen, {"base": base, "extended": ext, "chosen": "extended" if better else "base"}
+
+
+def evaluate_leave_one_repo_out(df: pd.DataFrame, features: list[str] | None = None) -> dict:
     """Train on all repositories but one, test on that one (transfer to unseen systems)."""
     out = {}
     for repo in sorted(df["repo"].unique()):
         tr, te = df[df["repo"] != repo], df[df["repo"] == repo]
         if tr.empty or tr["label"].nunique() < 2:
             continue
-        m = fit(tr)
+        feats = features or FEATURES
+        m = fit(tr, features=feats)
         x = te[FEATURES]
         structural = ((x["structural_out"] + x["structural_in"]) / 2).to_numpy()
-        out[repo] = {"learned": ranking_metrics(te, m.score_matrix(x.to_numpy(float))),
+        out[repo] = {"learned": ranking_metrics(te, m.score_matrix(te[feats].to_numpy(float))),
                      "fixed_weights": ranking_metrics(te, baseline_score(te.assign(structural=structural)))}
     return out

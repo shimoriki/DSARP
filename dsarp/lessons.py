@@ -53,8 +53,9 @@ class Lessons:
     def __init__(self, folder: str | Path, tag: str = ""):
         self.folder = Path(folder)
         self.file = self.folder / f"lessons{tag}.json"
-        self.data = {"banned": {}, "banned_sets": [], "risky": {}, "log": []}
+        self.data = {"banned": {}, "banned_sets": [], "risky": {}, "log": [], "ranking": []}
         self.other_log: list[dict] = []                          # other shards' logs (read only)
+        self.other_ranking: list[dict] = []                      # other shards' ranking examples (read only)
         for f in sorted(self.folder.glob("lessons*.json")):      # every shard's file
             try:
                 d = json.loads(f.read_text())
@@ -67,8 +68,10 @@ class Lessons:
                 self.data["risky"].setdefault(c, v)
             if f == self.file:
                 self.data["log"] = d.get("log", [])
+                self.data["ranking"] = d.get("ranking", [])
             else:
                 self.other_log += d.get("log", [])
+                self.other_ranking += d.get("ranking", [])
         self.added = 0
 
     # ------------------------------------------------------------------ reading (planner)
@@ -143,6 +146,17 @@ class Lessons:
                                      "api_measured": ((rec.get("api_measured") or {}).get("count")
                                                       if (rec.get("api_measured") or {}).get("measured") else None)})
 
+    def log_ranking(self, rec: dict, features: dict) -> None:
+        """One example for the fallback ranking (:mod:`dsarp.verify.ranking`): a verified plan, its features
+        (known before verification) and whether it became an accepted fix."""
+        self.data["ranking"].append({"group_id": rec.get("group_id"), "type": rec.get("type"),
+                                     "plan": rec.get("plan"), "features": features,
+                                     "accepted": bool(rec.get("accepted")), "status": rec.get("status"),
+                                     "predicted": rec.get("predicted_acceptance")})
+
+    def ranking_examples(self) -> list[dict]:
+        return self.data["ranking"] + self.other_ranking
+
     def api_factor(self, minimum: int = 3) -> float:
         """How the API changes japicmp measured on accepted fixes compare with the counts on the sources
         (sum measured + 1) / (sum counted + 1), between 0.25 and 4; 1 until ``minimum`` fixes were measured.
@@ -169,7 +183,7 @@ class Lessons:
     def save(self) -> None:
         self.folder.mkdir(parents=True, exist_ok=True)
         own = {"banned": self.data["banned"], "banned_sets": self.data["banned_sets"], "risky": self.data["risky"],
-               "log": self.data["log"]}
+               "log": self.data["log"], "ranking": self.data["ranking"]}
         self.file.write_text(json.dumps(own, indent=1))
 
     def summary(self) -> dict:

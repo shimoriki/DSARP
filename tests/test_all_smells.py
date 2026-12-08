@@ -152,7 +152,14 @@ def test_scattered_functionality_is_gathered(shop):
     assert out["context"]["concern_classes"] == ["com.shop.p.Tax", "com.shop.q.Fee"]
     rec = _rec(out)
     assert rec["benefit"] == 1.0 and len(rec["operations"]) == 1
-    assert rec["operations"][0]["class"] in ("com.shop.p.Tax", "com.shop.q.Fee")
+    # gathering the concern (one class moves) is still planned; since 0.22 the score may prefer moving the body of
+    # one scattering method into a concern class, with a delegate left behind (smaller change, no API change)
+    gather = [p for p in out["plans"] if p.get("operations") and p["operations"][0]["op"] == "move_class"]
+    assert gather and gather[0]["benefit"] == 1.0
+    assert gather[0]["operations"][0]["class"] in ("com.shop.p.Tax", "com.shop.q.Fee")
+    op = rec["operations"][0]
+    assert op.get("class") in ("com.shop.p.Tax", "com.shop.q.Fee") or (op.get("delegate") and
+                                                                       op["to_class"] in ("com.shop.p.Tax", "com.shop.q.Fee"))
 
 
 @needs_jdk

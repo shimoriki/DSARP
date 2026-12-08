@@ -137,7 +137,7 @@ def test_move_method_plan_moves_one_scattering_method_into_a_concern_class(more)
     assert op["op"] == "move_member" and op["from_class"] == "com.more.a.Report"
     assert op["to_class"] in ("com.more.p.Tax", "com.more.q.Fee")
     assert _removed(mm) and not mm["simulation"]["new_smells"]
-    assert out["model"]["move_method"] == {"scattering_methods": 2, "to_fix": 1, "movable": 2}
+    assert out["model"]["move_method"] == {"scattering_methods": 2, "to_fix": 1, "movable": 2, "with_delegate": 0}
 
 
 @needs_jdk

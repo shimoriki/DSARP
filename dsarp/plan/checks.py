@@ -294,6 +294,15 @@ def _move_member_check(self, o: dict, chk: OpCheck, after: dict[str, str]) -> No
             chk.edits.append({"edit": "deprecated_alias", "in": src, "members": o.get("members", [])})
     elif rf.kind.get(dst) != "class":
         chk.block(f"{dst} is not a class")
+    if o.get("delegate"):                          # Move Method keeping a delegating method (see scatter_moves)
+        from .scatter_moves import delegable
+        for m in members:
+            why = delegable(rf, m, src, dst)
+            if why:
+                chk.block(f"{m.split('#')[1]} cannot move to {dst.rsplit('.', 1)[-1]} with a delegate: {why}")
+            chk.edits.append({"edit": "move_body_keep_delegate", "member": m, "from_file": self.files.get(src, ""),
+                              "to_file": self.files.get(dst, "")})
+        return
     for m in members:
         info = rf.member_info.get(m)
         if info is None or (not info["static"] and not o.get("instance")):

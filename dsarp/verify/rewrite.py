@@ -222,7 +222,10 @@ class Rewriter:
         client_file = self.type_file[op["client"]]
         provider_file = self.type_file[op["provider"]]
         sigs = [s for s in (self._signature(m, repo) for m in op.get("methods", [])) if s]
-        root = self.file_root.get(client_file, "")
+        # the interface lives in the module of the package it belongs to: the client's (inversion) or, for a role
+        # interface in the provider's package, the provider's (which implements it)
+        home = provider_file if pkg == self.type_pkg.get(op["provider"]) else client_file
+        root = self.file_root.get(home, "")
         path = posixpath.join(root, pkg.replace(".", "/"), simple + ".java")
         # imports: those of the provider (unused ones are harmless) and classes of the provider's
         # package named in the signatures (these keep a dependency; re-detection will show it)
@@ -242,8 +245,11 @@ class Rewriter:
         imports += [f"import {ppkg}.{n};" for n in sorted(used & same_pkg) if ppkg != pkg]
         imports = [i for i in dict.fromkeys(imports) if not i.startswith(f"import {pkg}.{simple};")]
         body = [f"package {pkg};", ""] + imports + ([""] if imports else []) + [
-                f"/** Operations of {op['provider'].rsplit('.', 1)[-1]} used by "
-                f"{op['client'].rsplit('.', 1)[-1]} (extracted to invert the dependency). */",
+                (f"/** Operations of {op['provider'].rsplit('.', 1)[-1]} used by "
+                 f"{op['client'].rsplit('.', 1)[-1]} (extracted to invert the dependency). */"
+                 if len(clients or [op["client"]]) == 1 else
+                 f"/** Role of {op['provider'].rsplit('.', 1)[-1]}: the operations its "
+                 f"{len(clients)} clients use (extracted to segregate its interface). */"),
                 f"public interface {simple} {{"] + [f"    {s}" for s in sigs] + ["}", ""]
         self._write(repo / path, body)
         res.created.append(path)
@@ -290,6 +296,10 @@ class Rewriter:
             text = re.sub(r"^[ \t]*import\s+" + re.escape(op["provider"]) + r"[ \t]*;[ \t]*\n", "", text, flags=re.M)
         else:
             res.notes.append(f"{client} still uses {op['provider']} statically; import kept")
+        iface = interface_name(op)
+        if iface.rsplit(".", 1)[0] != self.type_pkg.get(client, client.rsplit(".", 1)[0]) \
+                and not _imports(text, iface) and not _imports_simple(text, simple):
+            text = _add_imports(text, [iface])         # a role interface in the provider's package
         _write_text(c, text)
         res.changed.add(client_file)
 
@@ -308,6 +318,7 @@ class Rewriter:
     def _apply(self, repo: str | Path, ops: list[dict], checks: list[dict] | None = None) -> ApplyResult:
         repo = Path(repo)
         res = ApplyResult()
+        self._delegate_names = defaultdict(set)           # names the moved bodies of this plan took
         edits: dict[str, list] = defaultdict(list)
         checks = checks or [o.get("check", {}) for o in ops]
         for op, chk in zip(ops, checks):
@@ -348,7 +359,9 @@ class Rewriter:
         for k, op in merged.items():
             self._extract_interface(op, repo, res, clients[k])
         for op in ops:                         # static members move after the line edits (found by declaration)
-            if op["op"] == "move_member" and op.get("instance"):
+            if op["op"] == "move_member" and op.get("delegate"):
+                self._delegate_methods(repo, op, res)
+            elif op["op"] == "move_member" and op.get("instance"):
                 self._move_instance_methods(repo, op, res)
             elif op["op"] == "move_member":
                 self._move_members(repo, op, res)
@@ -687,6 +700,121 @@ class Rewriter:
         res.notes.append(f"moved {len(members)} instance methods of {src} to {dst}"
                          + (f"; {left} calls left for the compiler to check" if left else ""))
 
+    def _delegate_methods(self, repo: Path, op: dict, res: ApplyResult) -> None:
+        """Move Method keeping a delegate: the body of each method becomes a ``public static`` method of
+        ``to_class`` with the same parameters, type parameters and ``throws``; the method in ``from_class`` keeps
+        its declaration (modifiers, annotations, overriding) and only calls it. Static members of the old class
+        that the body uses unqualified are qualified with the class name, unless a local variable or parameter
+        of the same name could be meant (then the compiler decides). A body that uses ``this`` or ``super`` is
+        left unchanged: the planner only proposes methods that do not need the object."""
+        src, dst = op["from_class"], op["to_class"]
+        members = op.get("members", [op["member"]])
+        sf, df = self.type_file.get(src), self.type_file.get(dst)
+        if not sf or not df or not (repo / sf).exists() or not (repo / df).exists():
+            res.notes.append(f"delegate: file of {src} or {dst} not found")
+            return
+        s_simple, d_simple = src.rsplit(".", 1)[-1], dst.rsplit(".", 1)[-1]
+        same_pkg = self.type_pkg.get(src) == self.type_pkg.get(dst)
+        text = _read_text(repo / sf)
+        lines = text.split("\n")
+        moved = []
+        used = self.__dict__.setdefault("_delegate_names", defaultdict(set))
+        dest_names = {n for mid, n in self.member_name.items() if mid.split("#", 1)[0] == dst}
+        for m in members:
+            name = self.member_name.get(m) or m.split("#", 1)[1].split("(")[0]
+            # the moved body keeps the method's name unless the destination has a member of that name already
+            # (or another moved body took it in this plan): then the old class's name is added (detectTypeDetector)
+            new_name = name
+            k = 2
+            while new_name in dest_names or new_name in used[dst]:
+                new_name = f"{name}{s_simple}" if k == 2 else f"{name}{s_simple}{k}"
+                k += 1
+            used[dst].add(new_name)
+            line = self.member_lines.get(m, (None, None))[0]
+            pat = re.compile(r"^(?!\s*(return|new|throw|else|if|while|for)\b)[^=;.]*[\w>\]]\s+" + re.escape(name)
+                             + r"\s*\(")
+            hits = [i for i, ln in enumerate(lines) if pat.search(ln) and not ln.strip().startswith(("*", "//"))]
+            if not hits:
+                res.notes.append(f"delegate: declaration of {m} not found")
+                return
+            decl = min(hits, key=lambda i: abs(i - (int(line) - 1 if line == line and line else 0)))
+            a_, b_ = self._member_span(text, lines, decl, "method")
+            blk = "\n".join(lines[a_: b_ + 1])
+            off = sum(len(x) + 1 for x in lines[a_:decl])
+            mt = re.compile(r"\b" + re.escape(name) + r"\s*\(").search(blk, off)
+            if mt is None:
+                res.notes.append(f"delegate: signature of {m} not understood")
+                return
+            start = mt.end() - 1
+            end = _matching(blk, start)
+            brace = blk.find("{", end) if end >= 0 else -1
+            semi = blk.find(";", end) if end >= 0 else -1
+            close = blk.rfind("}")
+            if end < 0 or brace < 0 or 0 <= semi < brace or close <= brace:
+                res.notes.append(f"delegate: {m} has no body (abstract or native)")
+                return
+            body = blk[brace + 1: close]
+            code = _strip_comments_and_strings(body)
+            if re.search(r"\b(this|super)\b", code):
+                res.notes.append(f"delegate: the body of {m} uses this or super; not moved")
+                return
+            params = [x.strip() for x in _split_args(blk[start + 1: end]) if x.strip()]
+            args = []
+            for prm in params:
+                prm = re.sub(r"@\w+(\([^)]*\))?", "", prm).replace("final ", "").strip()
+                args.append(re.sub(r"(\[\])+$", "", prm.split()[-1].replace("...", "")).strip())
+            pre = re.sub(r"@[\w.]+(\([^)]*\))?", "", blk[off: mt.start()])
+            pre = re.sub(r"\b(public|protected|private|static|final|synchronized|abstract|native|default|strictfp)\b",
+                         "", pre)
+            pre = re.sub(r"\s+", " ", pre).strip()
+            void = re.search(r"(^|[\s>])void$", pre) is not None
+            throws = re.sub(r"\s+", " ", blk[end + 1: brace]).strip()
+            # static members of the old class used unqualified (not shadowed by a local or a parameter)
+            for nm in sorted(self._statics_of(src), key=len, reverse=True):
+                if nm in args or re.search(r"[\w>\]]\s+" + re.escape(nm) + r"\s*[=;:,)]", code):
+                    continue
+                body = _sub_code(r"(?<![\w.$@])" + re.escape(nm) + r"\b", f"{s_simple}.{nm}", body)
+            moved.append("\n".join([
+                "", f"    /** Moved from {{@link {s_simple}#{name}}}, which delegates here. */",
+                f"    public static {pre} {new_name}({', '.join(params)}){(' ' + throws) if throws else ''} {{"
+                + body + "}"]))
+            indent = re.match(r"\s*", lines[decl]).group(0)
+            call = f"{d_simple}.{new_name}({', '.join(args)});"
+            stub = blk[:brace] + "{\n" + indent + "    " + ("" if void else "return ") + call + "\n" + indent + "}" + \
+                blk[close + 1:]
+            lines[a_: b_ + 1] = stub.split("\n")
+            text = "\n".join(lines)
+        if not same_pkg and not _imports(text, dst) and not _imports_simple(text, d_simple):
+            text = _add_imports(text, [dst])
+        _write_text(repo / sf, text)
+        res.changed.add(sf)
+        moved_code = _strip_comments_and_strings("\n".join(moved))
+        dtext = _read_text(repo / df)
+        dl = dtext.split("\n")
+        close = max(i for i, ln in enumerate(dl) if ln.strip().startswith("}"))
+        dl[close:close] = "\n".join(moved).split("\n")
+        dtext = "\n".join(dl)
+        need = []
+        src_text = _read_text(repo / sf)
+        for m_ in re.finditer(r"^\s*import\s+(static\s+)?([\w.]+)\.(\w+|\*)\s*;", src_text, re.M):
+            simple = m_.group(3)
+            fq = f"{'static ' if m_.group(1) else ''}{m_.group(2)}.{simple}"
+            if simple != "*" and re.search(r"(?<![\w$])" + re.escape(simple) + r"\b", moved_code) \
+                    and not _imports_simple(dtext, simple) and fq != dst:
+                need.append(fq)
+        if not same_pkg:
+            for t_, p_ in self.type_pkg.items():
+                if p_ == self.type_pkg.get(src) and self.top.get(t_) == t_ and t_ != dst:
+                    simple = t_.rsplit(".", 1)[-1]
+                    if re.search(r"(?<![\w.$])" + re.escape(simple) + r"\b", moved_code) and not _imports(dtext, t_) \
+                            and not _imports_simple(dtext, simple):
+                        need.append(t_)
+        if need:
+            dtext = _add_imports(dtext, sorted(set(need)))
+        _write_text(repo / df, dtext)
+        res.changed.add(df)
+        res.notes.append(f"moved the body of {len(members)} methods of {src} to {dst}; {s_simple} delegates")
+
     @staticmethod
     def _redirect(text: str, src: str, dst: str, names: set[str], inside_src: bool,
                   fields: set[str] | None = None) -> str:
@@ -1021,6 +1149,20 @@ def _close(text: str, start: int, op: str, cl: str) -> int:
 
 def _imports(text: str, fqn: str) -> bool:
     return re.search(r"^\s*import\s+" + re.escape(fqn) + r"\s*;", text, re.M) is not None
+
+
+_LITERALS = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*[\s\S]*?\*/')
+
+
+def _sub_code(pattern: str, repl: str, text: str) -> str:
+    """``re.sub`` on the code only: string and character literals and comments stay as they are."""
+    out, last = [], 0
+    for m in _LITERALS.finditer(text):
+        out.append(re.sub(pattern, repl, text[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(re.sub(pattern, repl, text[last:]))
+    return "".join(out)
 
 
 def _read_text(path: Path) -> str:

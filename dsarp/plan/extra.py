@@ -185,7 +185,8 @@ class ExtraFacts:
             if o["op"] == "move_member":
                 for m in o.get("members", [o["member"]]):
                     owner[m] = o["to_class"]
-                    moves[m] = o["to_class"]
+                    if not o.get("delegate"):               # a delegate stays: tests keep calling it
+                        moves[m] = o["to_class"]
         test_edges = self.test_edges
         if moves:
             olds = {self.top.get(m.split("#")[0], m.split("#")[0]) for m in moves}

@@ -74,6 +74,24 @@ def _new_name(rf: RepoFacts, owner: str, members: list[str], suffix: str = "") -
     return f"{pkg}.{simple}Part{k}{suffix}"
 
 
+def by_callers(users: dict[str, set[str]], movable: set[str], max_groups: int = MAX_COMMUNITIES) -> list[set[str]]:
+    """Groups of a class's members that its clients use together: members are joined by the number of clients
+    that use both (Leiden, fixed seed); a group's fields come with it only if they are used with it."""
+    from .cluster_split import communities
+    g = nx.Graph()
+    for u, used in users.items():
+        ms = sorted(m for m in used if m in movable)
+        g.add_nodes_from(ms)
+        for a, b in combinations(ms, 2):
+            w = g[a][b]["weight"] + 1 if g.has_edge(a, b) else 1
+            g.add_edge(a, b, weight=w)
+    if g.number_of_nodes() < 2 or g.number_of_edges() == 0:
+        return []
+    out = [set(c) for c in communities(g, 1.0, "leiden") if len(c) >= 2]
+    out.sort(key=lambda c: (-len(c), sorted(c)[0]))
+    return out[:max_groups]
+
+
 def extract_class(rf: RepoFacts, hub: str, th: det.Thresholds | None = None) -> dict | None:
     """A guided Extract Class plan for hub-like class ``hub`` (see the module docstring), or None."""
     from .classlevel import CLASS_HUB, index
@@ -163,6 +181,11 @@ def extract_class(rf: RepoFacts, hub: str, th: det.Thresholds | None = None) -> 
 
     tried = [evaluate(c) for c in comms]
     tried += [evaluate(a | b) for a, b in combinations(comms[:8], 2)]
+    # the same members grouped by their callers: members that the same clients use together (a role of the class,
+    # Interface Segregation); a client-driven split moves whole clients to the new class
+    for c in by_callers(users, movable):
+        if c not in comms:
+            tried.append({**evaluate(c), "source": "callers"})
     if not tried:
         return None
     fan0 = int(r0["fan_in"]) + int(r0["fan_out"])
@@ -198,8 +221,11 @@ def extract_class(rf: RepoFacts, hub: str, th: det.Thresholds | None = None) -> 
     return {"name": "guided_extract_class", "tier": "B", "guided": True, "refactoring": "Extract Class",
             "operations": [{"op": "extract_class", "from_class": hub, "new_class": new,
                             "methods": methods, "fields": fields, "callers": best["moved_users"] + best["shared_users"],
-                            "reason": f"{len(best['members'])} members of {hub.rsplit('.', 1)[-1]} work together "
-                                      "(dependency clustering of its members)"}],
+                            "reason": (f"{len(best['members'])} members of {hub.rsplit('.', 1)[-1]} are used by the same "
+                                       "clients (clustering of its members by their callers)"
+                                       if best.get("source") == "callers" else
+                                       f"{len(best['members'])} members of {hub.rsplit('.', 1)[-1]} work together "
+                                       "(dependency clustering of its members)")}],
             "manual_steps": steps,
             "simulation": {"target_before": before, "target_after": after, "target_removed": removed,
                            "new_smells": ([{"type": "hub_like_dependency", "central": new}]

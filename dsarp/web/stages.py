@@ -199,6 +199,9 @@ STAGES: tuple[Stage, ...] = (
                    Option("memory", "--memory", "text", "4g", "Java heap"),
                    Option("no_control_runs", "--no-control-runs", "bool", False, "do not run failing tests on the "
                           "unchanged code (control run) to check that the change broke them"),
+                   Option("ranking", "--ranking", "choice", "auto", "order the fallback plans by a model learnt from "
+                          "earlier verifications (auto: only when it predicts acceptance better than chance)",
+                          ("auto", "never")),
                    Option("detectors", "@config", "bool", True, "run the configured detectors (Arcan, Designite) "
                           "on accepted fixes to confirm them")),
           resources=Resources(8, "32G", "12:00:00")),

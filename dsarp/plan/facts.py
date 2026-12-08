@@ -278,7 +278,7 @@ class RepoFacts:
 
     # ------------------------------------------------------------ affinity
 
-    def features(self, c: str, pkg: str) -> dict[str, float]:
+    def features(self, c: str, pkg: str, extra: bool = False) -> dict[str, float]:
         """Evidence that class ``c`` belongs in package ``pkg`` (``c`` itself excluded from ``pkg``).
 
         structural_out / structural_in: share of the class's outgoing / incoming
@@ -303,7 +303,13 @@ class RepoFacts:
         for o in sorted(others)[:60]:
             pkg_t |= tokens(o[len(pkg) + 1:])
         import math
+        more = {}
+        if extra:                       # community and name_tfidf (learned affinity models that use them)
+            comm = self._communities().get(c, set()) - {c}
+            more = {"community": len(comm & others) / len(comm) if comm else 0.0,
+                    "name_tfidf": self._name_tfidf(mine_t, pkg_t)}
         return {
+            **more,
             "structural_out": o_pkg / w_out if w_out else 0.0,
             "structural_in": i_pkg / w_in if w_in else 0.0,
             "structural": (o_pkg + i_pkg) / (w_out + w_in) if w_out + w_in else 0.0,
@@ -312,6 +318,54 @@ class RepoFacts:
             "package_name": len(mine_t & name_t) / len(mine_t) if mine_t else 0.0,
             "log_size": math.log1p(len(others)),
         }
+
+    def _communities(self) -> dict[str, set[str]]:
+        """Each production class -> its community in the class graph of dependencies and co-changes (Leiden,
+        fixed seed; Louvain split into connected parts where networkx has no Leiden). A wider view than the
+        direct dependencies: where the classes that work with the class's own neighbours live."""
+        if "_communities_cache" not in self.__dict__:
+            import networkx as nx
+            from .cluster_split import communities
+            g = nx.Graph()
+            g.add_nodes_from(self.prod)
+            for (a, b), e in self.edges.items():
+                if a in self.prod and b in self.prod and a != b:
+                    w = g[a][b]["weight"] + e.weight if g.has_edge(a, b) else float(e.weight)
+                    g.add_edge(a, b, weight=w)
+            by_file = {f: c for c, f in self.file.items() if c in self.prod and f}
+            for f, others in self.cochange.items():
+                a = by_file.get(f)
+                if a is None:
+                    continue
+                for f2, n in others.items():
+                    b = by_file.get(f2)
+                    if b is not None and b != a:
+                        w = g[a][b]["weight"] + n if g.has_edge(a, b) else float(n)
+                        g.add_edge(a, b, weight=w)
+            out: dict[str, set[str]] = {}
+            for comm in communities(g, 1.0, "leiden"):
+                for c in comm:
+                    out[c] = set(comm)
+            self.__dict__["_communities_cache"] = out
+        return self.__dict__["_communities_cache"]
+
+    def _name_tfidf(self, mine: set[str], theirs: set[str]) -> float:
+        """Cosine of the class's name words and the package's words, weighted by how rare each word is among
+        all class names (a shared rare word says more than a shared common one)."""
+        if not mine or not theirs:
+            return 0.0
+        if "_idf_cache" not in self.__dict__:
+            import math
+            from collections import Counter
+            df = Counter(w for c in self.prod for w in tokens(c.rsplit(".", 1)[-1]))
+            n = max(1, len(self.prod))
+            self.__dict__["_idf_cache"] = ({w: math.log((1 + n) / (1 + k)) + 1.0 for w, k in df.items()},
+                                           math.log(1 + n) + 1.0)
+        idf, top = self.__dict__["_idf_cache"]
+        dot = sum(idf.get(w, top) ** 2 for w in mine & theirs)
+        na = sum(idf.get(w, top) ** 2 for w in mine) ** 0.5
+        nb = sum(idf.get(w, top) ** 2 for w in theirs) ** 0.5
+        return dot / (na * nb) if na and nb else 0.0
 
     def affinity(self, c: str, pkg: str) -> float:
         """How well class ``c`` fits package ``pkg`` (0..1).
@@ -322,8 +376,8 @@ class RepoFacts:
         cache = self.__dict__.setdefault("_aff_cache", {})
         if key in cache:
             return cache[key]
-        f = self.features(c, pkg)
         model = self.__dict__.get("affinity_model")
+        f = self.features(c, pkg, extra=model is not None and bool({"community", "name_tfidf"} & set(model.features)))
         if model is not None:
             val = round(float(model.score(f)), 4)
         else:
