@@ -1,0 +1,11 @@
+name: apache-pdfbox
+repo_url: C:/Users/Rohit/PycharmProjects/dsarp-project/data/raw/repos/apache-pdfbox
+commit: bf37c60dfa43cb9fb21497b44a667d091d809084
+language: java
+build: maven
+detectors:
+  - tool: designite
+    path: "C:/Users/Rohit/dsarp-runs/final-e2e/designite/apache-pdfbox"
+  - tool: arcan
+    path: "C:/Users/Rohit/dsarp-runs/arcan-trials/apache-pdfbox/arcan2"
+protected_api: []

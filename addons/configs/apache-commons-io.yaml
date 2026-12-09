@@ -1,0 +1,11 @@
+name: apache-commons-io
+repo_url: C:/Users/Rohit/PycharmProjects/dsarp-project/data/raw/repos/apache-commons-io
+commit: 797ae600c80b69967f703c2165866b656ed8e808
+language: java
+build: maven
+detectors:
+  - tool: designite
+    path: "C:/Users/Rohit/dsarp-runs/final-e2e/designite/apache-commons-io"
+  - tool: arcan
+    path: "C:/Users/Rohit/dsarp-runs/arcan-trials/apache-commons-io/arcan2"
+protected_api: []

@@ -1,0 +1,11 @@
+name: apache-commons-validator
+repo_url: C:/Users/Rohit/PycharmProjects/dsarp-project/data/raw/repos/apache-commons-validator
+commit: 0b9d5dc6f6fff4f0f692c3a1b79a0f27f1ebc943
+language: java
+build: maven
+detectors:
+  - tool: designite
+    path: "C:/Users/Rohit/dsarp-runs/final-e2e/designite/apache-commons-validator"
+  - tool: arcan
+    path: "C:/Users/Rohit/dsarp-runs/arcan-trials/apache-commons-validator/arcan2"
+protected_api: []

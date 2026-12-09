@@ -1,0 +1,11 @@
+name: struts
+repo_url: https://github.com/apache/struts
+commit: d59aea5f5d6099ba09e894cb8810e00a37e112b1
+language: java
+build: maven
+detectors:
+  - tool: designite
+    path: "C:/Users/Rohit/PycharmProjects/dsarp-project/DSARP dataset/Designite/struts"
+  - tool: arcan
+    path: "C:/Users/Rohit/PycharmProjects/dsarp-project/DSARP dataset/Arcan/Struts"
+protected_api: []

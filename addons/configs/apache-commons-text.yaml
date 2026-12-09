@@ -1,0 +1,11 @@
+name: apache-commons-text
+repo_url: C:/Users/Rohit/PycharmProjects/dsarp-project/data/raw/repos/apache-commons-text
+commit: 79083a00a3c593592a42dd975b6e9ed27e35179a
+language: java
+build: maven
+detectors:
+  - tool: designite
+    path: "C:/Users/Rohit/dsarp-runs/final-e2e/designite/apache-commons-text"
+  - tool: arcan
+    path: "C:/Users/Rohit/dsarp-runs/arcan-trials/apache-commons-text/arcan2"
+protected_api: []

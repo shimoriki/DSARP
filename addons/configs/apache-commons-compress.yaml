@@ -1,0 +1,11 @@
+name: apache-commons-compress
+repo_url: C:/Users/Rohit/PycharmProjects/dsarp-project/data/raw/repos/apache-commons-compress
+commit: 69a29b75922f7e525412dc6b7454b70d1f2be2bd
+language: java
+build: maven
+detectors:
+  - tool: designite
+    path: "C:/Users/Rohit/dsarp-runs/final-e2e/designite/apache-commons-compress"
+  - tool: arcan
+    path: "C:/Users/Rohit/dsarp-runs/arcan-trials/apache-commons-compress/arcan2"
+protected_api: []

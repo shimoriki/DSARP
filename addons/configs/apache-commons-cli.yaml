@@ -1,0 +1,11 @@
+name: apache-commons-cli
+repo_url: C:/Users/Rohit/PycharmProjects/dsarp-project/data/raw/repos/apache-commons-cli
+commit: afb0fd148517b1bf8316ebbc44ec9ec8b201452a
+language: java
+build: maven
+detectors:
+  - tool: designite
+    path: "C:/Users/Rohit/dsarp-runs/final-e2e/designite/apache-commons-cli"
+  - tool: arcan
+    path: "C:/Users/Rohit/dsarp-runs/arcan-trials/apache-commons-cli/arcan2"
+protected_api: []
