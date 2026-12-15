@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .a8 import prompt as pr
 from .a8.archive import save, write_index
 from .a8.base import applied_patches, build_base_tree, load_facts
 from .a8.centers import make_batches
@@ -35,6 +36,7 @@ from .a8.targets import applied_groups, load_targets, split_phases
 from .a8.validate import choose, parse
 
 BASE_URL = "https://integrate.api.nvidia.com/v1"
+TRUNCATED = "\n[A8: answer truncated at max_tokens]"
 
 
 def nemotron(prompt: str, system: str = SYSTEM) -> str:
@@ -48,15 +50,18 @@ def nemotron(prompt: str, system: str = SYSTEM) -> str:
         model=MODEL, messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
         temperature=1, top_p=0.95, max_tokens=16384,
         extra_body={"chat_template_kwargs": {"enable_thinking": True}}, stream=True)
-    answer = []
+    answer, finish = [], None
     for chunk in stream:
-        if chunk.choices and chunk.choices[0].delta.content is not None:
-            answer.append(chunk.choices[0].delta.content)
-    return "".join(answer)
+        if chunk.choices:
+            if chunk.choices[0].delta.content is not None:
+                answer.append(chunk.choices[0].delta.content)
+            finish = chunk.choices[0].finish_reason or finish
+    return "".join(answer) + (TRUNCATED if finish == "length" else "")
 
 
 def ask_cached(text: str, ask: Callable[[str], str], cache: Path) -> Tuple[str, str]:
-    """(answer, prompt sha256) for this exact prompt; from the cache when it was asked before."""
+    """(answer, prompt sha256) for this exact prompt; from the cache when it was asked before. Only an answer
+    that parses is cached, so a rerun asks again after an unparseable or truncated one (temperature 1)."""
     key = hashlib.sha256((MODEL + "\n" + SYSTEM + "\n" + text).encode("utf-8")).hexdigest()
     if cache.exists():
         hit = json.loads(cache.read_text(encoding="utf-8"))
@@ -64,13 +69,16 @@ def ask_cached(text: str, ask: Callable[[str], str], cache: Path) -> Tuple[str, 
             return hit["answer"], key
     t0 = time.time()
     answer = ask(text)
+    if parse(answer) is None:
+        return answer, key
     cache.parent.mkdir(parents=True, exist_ok=True)
     cache.write_text(json.dumps({"sha256": key, "model": MODEL, "secs": round(time.time() - t0), "answer": answer},
                                 indent=1), encoding="utf-8")
     return answer, key
 
 
-def _rows(batch: Dict[str, Any], plan: Optional[Dict[str, Any]], why: str, folder: Path) -> List[Dict[str, Any]]:
+def _rows(batch: Dict[str, Any], plan: Optional[Dict[str, Any]], why: str, folder: Path, lim: List[str]
+          ) -> List[Dict[str, Any]]:
     p = plan or {}
     return [{
         "key": t["smell_id"], "planner": "llm", "type": t["type"], "level": t["level"], "phase": batch["phase"],
@@ -79,7 +87,7 @@ def _rows(batch: Dict[str, Any], plan: Optional[Dict[str, Any]], why: str, folde
         "prediction": p.get("prediction", {}).get(t["smell_id"]),
         "evidence_used": p.get("evidence_used", []), "unsupported_claims": p.get("unsupported_claims", []),
         "edge_direction_status": "claimed" if plan else "requires_source_inspection",
-        "limitations": p.get("limitations", list(batch["scope"]["trimmed"])),
+        "limitations": lim,
         "verification_status": "draft"} for t in batch["smells"]]
 
 
@@ -95,12 +103,13 @@ def run(root: Path, ask: Callable[[str], str] = nemotron, all_smells: bool = Fal
     else:
         patches, notes = applied_patches(res)
         tree, groups = build_base_tree(out / "tree", patches, out / "a8_base", notes), applied_groups(res)
-    facts = load_facts(tree, out / ("a8_work" + suffix))
+    work = out / ("a8_work" + suffix) / tree.name                # one per base tree: prepare's cache is per folder
+    facts = load_facts(tree, work)
     targets, dropped = load_targets(res, all_smells)
     phase1, phase2 = ({}, targets) if all_smells else split_phases(targets, groups, patches)
     batches = make_batches(phase1, phase2, facts, groups)
     hist = history(res)
-    base = {"tree": str(tree), "patches": [str(p) for p in patches], "notes": notes}
+    base = {"tree": str(tree), "work": str(work), "patches": [str(p) for p in patches], "notes": notes}
     files = {c: f["file"] for c, f in facts["classes"].items()}
     rows_path = out / ("llm_fallback%s.jsonl" % suffix)
     rows: List[Dict[str, Any]] = []
@@ -108,14 +117,22 @@ def run(root: Path, ask: Callable[[str], str] = nemotron, all_smells: bool = Fal
     rows_path.write_text("", encoding="utf-8")
     for b in batches:
         text, trims = render(context(b, facts, hist, tree=tree))
-        answer, sha = ask_cached(text, ask, plans_dir / b["batch"] / "cache.json")
-        raws = parse(answer)
-        if raws is None:
-            chosen, plans, why = None, [], "unparseable answer"
+        chosen, plans = None, []
+        if len(text) > pr.MAX_PROMPT_CHARS:                    # even the cycle edges do not fit: never sent
+            answer, sha = "", hashlib.sha256(text.encode("utf-8")).hexdigest()
+            why = "prompt over budget (%d > %d chars after trimming)" % (len(text), pr.MAX_PROMPT_CHARS)
         else:
-            chosen, plans, why = choose(raws, b, facts, tree)
+            answer, sha = ask_cached(text, ask, plans_dir / b["batch"] / "cache.json")
+            try:
+                raws = parse(answer)
+                if raws is None:
+                    why = "unparseable answer" + (" (truncated at max_tokens)" if TRUNCATED in answer else "")
+                else:
+                    chosen, plans, why = choose(raws, b, facts, tree)
+            except Exception as e:                             # a malformed answer must not end the run
+                chosen, plans, why = None, [], "validation error: %s: %s" % (type(e).__name__, str(e)[:200])
         folder = save(plans_dir, b, text, answer, sha, chosen, plans, why, base, trims, files)
-        rows += _rows(b, chosen, why, folder)
+        rows += _rows(b, chosen, why, folder, list(b["scope"]["trimmed"]) + trims + list(notes))
         status[b["batch"]] = {"status": "planned" if chosen else "no_plan", "why": why, "folder": str(folder)}
         rows_path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
         write_index(plans_dir, batches, status, dropped)

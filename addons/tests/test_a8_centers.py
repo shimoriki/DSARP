@@ -148,3 +148,12 @@ def test_sccs_match_brute_force():
                     changed = True
         brute = {frozenset(m for m in nodes if m in reach[n] and n in reach[m]) for n in nodes}
         assert {frozenset(c) for c in ce._sccs(nodes, edges)} == {c for c in brute if len(c) > 1}
+
+
+def test_phase2_scope_keeps_target_packages(monkeypatch):
+    """Review fix: a target 2 hops from an SCC keeps its own package even when ring trimming is needed."""
+    monkeypatch.setattr(ce, "MAX_PACKAGES", 30)
+    edges = CYCLE + [("a.A", "m.M"), ("m.M", "far.Z")] + [("a.A", "r%d.R" % i) for i in range(40)]
+    f = facts(edges)
+    b = ce.make_batches({}, [target("t", ["far"], typ="unstable_dependency")], f, {})
+    assert len(b) == 1 and "far" in b[0]["scope"]["core"] and "far.Z" in b[0]["scope"]["files"]

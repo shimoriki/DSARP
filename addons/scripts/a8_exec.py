@@ -9,8 +9,9 @@
 Whoever executes the plan (Claude, a developer) edits that tree one step at a time, runs `mvn -q -o test-compile`,
 and records the step with `step` (one commit per step). `revert` undoes the last step, or a failed uncommitted
 attempt, with new commits: history is never rewritten and this script deletes nothing. `finish` writes
-batch.patch (base..HEAD), checks it against the plan's scope contract, and only then judges it on a copy of the base
-tree with every gate (`measure`), Arcan and Designite; the workspace itself is never handed to the judge.
+judge-<n>/batch.patch (base..HEAD, byte-exact), checks it against the plan's scope contract, and only then judges it
+on a copy of the base tree with every gate (`measure`), Arcan and Designite; the workspace itself is never handed
+to the judge. Every `finish` gets a new judge-<n> folder, so earlier judgements stay.
 """
 from __future__ import annotations
 
@@ -27,7 +28,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dsarp.experiments.large_cycle import _baseline_tests  # noqa: E402
 from dsarp.experiments.scc_dissolve import measure, prepare  # noqa: E402
-from dsarp.experiments.t_trials import lf_patch  # noqa: E402
 from dsarp.tools.arcan import ArcanAdapter  # noqa: E402
 
 from dsarp_addons import designite  # noqa: E402
@@ -75,6 +75,10 @@ def init(folder: Path) -> int:
                                                     "created": time.strftime("%Y-%m-%dT%H:%M:%S")}, indent=1),
                                         encoding="utf-8")
     _git(tmp / "tree", "init", "-q")
+    exclude = tmp / "tree" / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a", encoding="utf-8") as f:
+        f.write("\ntarget/\n")                                  # build output of the per-step test-compile
     _git(tmp / "tree", "add", "-A")
     _git(tmp / "tree", "commit", "-q", "-m", "base")
     tmp.rename(ws)
@@ -125,29 +129,32 @@ def finish(ws: Path) -> int:
         return _fail("uncommitted changes: record them with `step` or undo them with `revert` first")
     plan = json.loads((ws / "plan.json").read_text(encoding="utf-8"))
     first = _git(tree, "rev-list", "--max-parents=0", "HEAD").split()[0]
-    patch = ws / "batch.patch"
+    judge = ws / ("judge-%d" % (1 + sum(1 for d in ws.glob("judge-*") if d.is_dir())))
+    judge.mkdir()
+    patch = judge / "batch.patch"
     patch.write_bytes(subprocess.run(GIT + ["diff", "--binary", first, "HEAD"], cwd=tree, capture_output=True,
                                      check=True).stdout)
     violations = scope_violations(plan, patch)
     verdict: Dict[str, Any] = {"violations": violations, "patch": str(patch), "accepted": False}
     if violations:
         verdict.update(stage="scope_violation", verification_status="scope_violation")
-        (ws / "judge.json").write_text(json.dumps(verdict, indent=1), encoding="utf-8")
+        (judge / "judge.json").write_text(json.dumps(verdict, indent=1), encoding="utf-8")
         for v in violations:
             print(v)
         return 1
-    base_tree, judge = Path(plan["base"]["tree"]), ws / "judge"
-    judge.mkdir(exist_ok=True)
+    base_tree = Path(plan["base"]["tree"])
+    work = Path(plan["base"].get("work") or lay["work"] / base_tree.name)    # the planner's facts for this tree
     pkgs = list(plan["center"]["packages"])
-    base = prepare(base_tree, lay["work"])
-    tests = _baseline_tests(base_tree, lay["work"])
-    r = measure(base_tree, {"patch": str(lf_patch(patch, judge)), "component": pkgs, "size": len(pkgs) + 1,
+    base = prepare(base_tree, work)
+    tests = _baseline_tests(base_tree, work)
+    # the patch is byte-exact against a copy of the base tree: no lf_patch, which would break CRLF files
+    r = measure(base_tree, {"patch": str(patch), "component": pkgs, "size": len(pkgs) + 1,
                             "moves": [], "predicted_left": len(pkgs), "planner": "llm"},
                 base, judge, tests, "text", False, keep_copy=True)
     v = r.get("verdict") or {}
     accepted = bool(v.get("accepted"))
-    a_before, a_after = _arcan(lay["work"] / "arcan_before" / "arcan"), _arcan(judge / "work" / "arcan_after" / "arcan")
-    d_before = _designite_before(base_tree, lay["work"]) if accepted else None
+    a_before, a_after = _arcan(work / "arcan_before" / "arcan"), _arcan(judge / "work" / "arcan_after" / "arcan")
+    d_before = _designite_before(base_tree, work) if accepted else None
     copy = judge / "accepted_copy"
     d_after = designite.run(copy, judge / "designite_after") if d_before is not None and copy.is_dir() else None
     finals = {}
@@ -158,13 +165,13 @@ def finish(ws: Path) -> int:
             des = designite_outcome(smell, d_before, d_after) if accepted else None
             final = (des or arc or "unconfirmed") if accepted else (r.get("stage") or "rejected")
             finals[s["smell_id"]] = final
-            f.write(json.dumps({"key": s["smell_id"], "batch": plan["batch"], "workspace": str(ws),
+            f.write(json.dumps({"key": s["smell_id"], "batch": plan["batch"], "workspace": str(ws), "judge": str(judge),
                                 "stage": r.get("stage"), "accepted": accepted, "failed_gate": v.get("failed_gate"),
                                 "why": (v.get("why") or r.get("why") or "")[:300], "arcan": arc, "designite": des,
                                 "final": final, "verification_status": final}) + "\n")
     verdict.update(stage=r.get("stage"), accepted=accepted, failed_gate=v.get("failed_gate"),
                    why=(v.get("why") or r.get("why") or "")[:300], smells=finals)
-    (ws / "judge.json").write_text(json.dumps(verdict, indent=1, default=str), encoding="utf-8")
+    (judge / "judge.json").write_text(json.dumps(verdict, indent=1, default=str), encoding="utf-8")
     print("accepted" if accepted else "rejected", json.dumps(finals))
     return 0
 

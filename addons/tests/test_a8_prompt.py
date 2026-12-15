@@ -92,3 +92,21 @@ def test_history_reads_outcomes_verification_and_a5(tmp_path):
     h = pr.history(res)["s1"]
     assert h == {"t_label": "no_plan", "t_why": "nothing compiled", "failed_gate": "",
                  "t_dropped_ops": [{"op": "extract_interface"}], "a5_why": "no move"}
+
+
+def test_render_trims_core_classes_to_budget():
+    """Review fix: a 40-package x 60-class SCC with 25 smells must still fit; cycle edges survive longest."""
+    classes = {"p%d.C%d" % (i, j): {"package": "p%d" % i, "file": "src/main/java/p%d/C%d.java" % (i, j),
+                                    "public": True, "abstract": False, "serializable": False, "reflective": False,
+                                    "api": True, "lines": 100, "ring": "core"} for i in range(40) for j in range(60)}
+    pk = ["p%d" % i for i in range(40)]
+    ctx = {"batch": "B-1", "phase": 2, "center": {"kind": "package_scc", "packages": pk, "classes": []},
+           "smells": [{"smell_id": "s%d" % k, "tool": "arcan", "type": "cyclic_dependency", "level": "package",
+                       "severity": "", "members": pk, "goal": "g", "history": {}} for k in range(25)],
+           "scope": {"core": pk, "ring1": [], "ring2": [], "scattered": []}, "classes": classes,
+           "cycle_edges": ["p%d.C0 -> p%d.C0" % (i, (i + 1) % 40) for i in range(40)], "other_edges": [],
+           "unused_imports": {}, "edge_members": {}, "limitations": []}
+    text, trims = pr.render(ctx)
+    assert len(text) <= pr.MAX_PROMPT_CHARS
+    assert any("core class records" in t for t in trims)
+    assert "p0.C0 -> p1.C0" in text and '"p0.C0"' in text            # classes on cycle edges are kept longest

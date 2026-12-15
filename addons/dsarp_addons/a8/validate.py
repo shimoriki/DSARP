@@ -29,13 +29,22 @@ CYCLE_TYPES = ("cyclic_dependency",)
 def parse(answer: str) -> Optional[List[Dict[str, Any]]]:
     """The plans in the model's answer; [] for {"plans": []}; None when the answer is not the JSON asked for."""
     text = re.sub(r"<think>.*?</think>", "", answer or "", flags=re.S)
-    m = re.search(r"\{.*\}", text, re.S)
-    try:
-        data = json.loads(m.group(0)) if m else None
-    except ValueError:
-        return None
-    plans = data.get("plans") if isinstance(data, dict) else None
-    return [p for p in plans if isinstance(p, dict)] if isinstance(plans, list) else None
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"\{", text):                 # the first JSON object holding "plans", prose around it
+        try:
+            data, _ = dec.raw_decode(text, m.start())
+        except ValueError:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("plans"), list):
+            return [p for p in data["plans"] if isinstance(p, dict)]
+    return None
+
+
+def _strs(v: Any) -> Optional[List[str]]:
+    """v as a list of strings ([] for None); None when it is anything else."""
+    if v is None:
+        return []
+    return v if isinstance(v, list) and all(isinstance(x, str) for x in v) else None
 
 
 def _pkg(c: str) -> str:
@@ -69,6 +78,10 @@ def _check_op(op: Dict[str, Any], facts: Dict[str, Any], classes: Set[str], pack
         return ["unknown tool operation %r" % name]
     if set(op) - {"op"} != set(OPS[name]):
         return ["op keys must be %s" % ", ".join(("op",) + OPS[name])]
+    for k in OPS[name]:
+        listy = k in ("members", "methods")
+        if not (isinstance(op[k], str) or (listy and _strs(op[k]) is not None)):
+            return ["op %s must be %s" % (k, "a string or a list of strings" if listy else "a string")]
     fc = facts["classes"]
     bad = ["unknown class %s" % op[k] for k in OP_CLASSES[name] if op[k] not in classes]
     if bad:
@@ -123,12 +136,17 @@ def validate_plan(raw: Dict[str, Any], batch: Dict[str, Any], facts: Dict[str, A
     packages = {fc[c]["package"] for c in classes}
     status: Dict[str, str] = {}
     steps, unsupported, evidence = [], [], []
-    for i, st in enumerate(raw.get("steps") or []):
+    raw_steps = raw.get("steps") if isinstance(raw.get("steps"), list) else []
+    for i, st in enumerate(raw_steps):
         st = dict(st) if isinstance(st, dict) else {"raw": st}
         sid = str(st.get("id") or "s%d" % (i + 1))
         st["id"] = sid
         why: List[str] = []
         scope_why: List[str] = []
+        for k in ("files", "test_files", "creates", "removes_edges", "after", "evidence", "smells"):
+            if _strs(st.get(k)) is None:
+                why.append("%s must be a list of strings" % k)
+                st[k] = []
         kind = st.get("kind")
         for dep in st.get("after") or []:
             if status.get(dep) == "invalid":
@@ -139,7 +157,7 @@ def validate_plan(raw: Dict[str, Any], batch: Dict[str, Any], facts: Dict[str, A
             op = st.get("op") if isinstance(st.get("op"), dict) else {}
             why += _check_op(op, facts, classes, packages, tree)
             for k in OP_CLASSES.get(op.get("op"), ()):
-                f = fc.get(op.get(k), {}).get("file")
+                f = fc.get(op.get(k), {}).get("file") if isinstance(op.get(k), str) else None
                 if f and f not in scope_files:
                     scope_why.append("%s is outside the batch scope" % f)
         elif kind == "manual":
@@ -170,6 +188,7 @@ def validate_plan(raw: Dict[str, Any], batch: Dict[str, Any], facts: Dict[str, A
                     evidence.append(e)
             else:
                 unsupported.append("dependency not in the code: %s" % e)
+        st["removes_edges"] = [e for e in st.get("removes_edges") or [] if _edge_pair(e) in facts["edges"]]
         st["status"] = "invalid" if why else "out_of_scope" if scope_why else "valid"
         st["reasons"] = why + scope_why
         if why:

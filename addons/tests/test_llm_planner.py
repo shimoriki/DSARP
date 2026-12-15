@@ -125,12 +125,13 @@ def test_unparseable_answer_is_no_plan(tmp_path, setup):
 
 def test_ask_cached(tmp_path):
     calls = []
-    ask = lambda p: calls.append(p) or "A"
+    ok = '{"plans": []}'
+    ask = lambda p: calls.append(p) or ok
     c = tmp_path / "cache.json"
     a1 = lp.ask_cached("P", ask, c)
     a2 = lp.ask_cached("P", ask, c)
-    assert a1 == a2 and a1[0] == "A" and len(calls) == 1
-    assert lp.ask_cached("Q", ask, c)[0] == "A" and len(calls) == 2
+    assert a1 == a2 and a1[0] == ok and len(calls) == 1
+    assert lp.ask_cached("Q", ask, c)[0] == ok and len(calls) == 2
 
 
 def test_missing_key_exits(tmp_path, monkeypatch):
@@ -139,3 +140,56 @@ def test_missing_key_exits(tmp_path, monkeypatch):
         lp.main([str(tmp_path)])
     with pytest.raises(RuntimeError, match="NVIDIA_API_KEY is not set"):
         lp.nemotron("hi")
+
+
+def test_ask_cached_does_not_keep_unparseable(tmp_path):
+    calls = []
+    c = tmp_path / "cache.json"
+    lp.ask_cached("P", lambda p: calls.append(p) or "garbage", c)
+    lp.ask_cached("P", lambda p: calls.append(p) or "garbage", c)
+    assert len(calls) == 2 and not c.exists()
+
+
+def test_truncated_answer_reported(tmp_path, setup):
+    root = _root(tmp_path)
+    lp.run(root, ask=lambda p: '{"plans": [{"steps": [' + lp.TRUNCATED)
+    rows = _rows(root / "results" / "addons" / "llm_fallback.jsonl")
+    assert {r["why"] for r in rows} == {"unparseable answer (truncated at max_tokens)"}
+
+
+def test_validation_error_is_no_plan(tmp_path, setup, monkeypatch):
+    stub, calls = setup
+    root = _root(tmp_path)
+
+    def boom(*a, **k):
+        raise TypeError("unhashable type: 'list'")
+    monkeypatch.setattr(lp, "choose", boom)
+    lp.run(root, ask=stub)
+    rows = _rows(root / "results" / "addons" / "llm_fallback.jsonl")
+    assert {r["stage"] for r in rows} == {"no_plan"}
+    assert all(r["why"].startswith("validation error: TypeError") for r in rows)
+
+
+def test_prompt_over_budget_not_sent(tmp_path, setup, monkeypatch):
+    from dsarp_addons.a8 import prompt as pr
+    stub, calls = setup
+    root = _root(tmp_path)
+    monkeypatch.setattr(pr, "MAX_PROMPT_CHARS", 50)
+    lp.run(root, ask=stub)
+    rows = _rows(root / "results" / "addons" / "llm_fallback.jsonl")
+    assert not calls and all(r["why"].startswith("prompt over budget") for r in rows)
+
+
+def test_rows_carry_limitations_and_work_dir_per_tree(tmp_path, setup, monkeypatch):
+    stub, calls = setup
+    root = _root(tmp_path)
+    seen = []
+    monkeypatch.setattr(lp, "applied_patches", lambda res: ([], ["A4 facade for G accepted but not stored"]))
+    monkeypatch.setattr(lp, "load_facts", lambda tree, work: seen.append(Path(work)) or _facts(tree, work))
+    plans = lp.run(root, ask=stub)
+    add = root / "results" / "addons"
+    rows = _rows(add / "llm_fallback.jsonl")
+    assert all("A4 facade for G accepted but not stored" in r["limitations"] for r in rows)
+    assert seen == [add / "a8_work" / "a8_base"]
+    plan = json.loads(next(plans.glob("B-*/*/plan.json")).read_text(encoding="utf-8"))
+    assert plan["base"]["work"] == str(add / "a8_work" / "a8_base")

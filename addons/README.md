@@ -47,8 +47,9 @@ the old ones stay. Every step of a plan is `valid`, `invalid` (with reasons) or 
     py scripts/a8_exec.py finish results/addons/llm_exec/<batch>/<sha>       # scope check, then every gate
 
 The workspace is a git repository with one commit per step. Nothing in this code deletes or rewrites it: a revert is
-a new commit and a second `init` refuses. `finish` writes `batch.patch`, stops with `judge.json` listing the
+a new commit and a second `init` refuses; `target/` is excluded so the per-step build is never committed. Each
+`finish` makes a new `judge-<n>/` folder: it writes `batch.patch` there, stops with `judge.json` listing the
 violations when the patch leaves the plan's scope contract (`py scripts/scope_check.py plan.json batch.patch`
 checks it on its own), and otherwise judges the patch on a copy of the base tree (A1 gates, Arcan, Designite).
-The result goes to `judge.json` and `results/addons/llm_exec[_all].jsonl`; the workbook counts a smell removed
+The result goes to `judge-<n>/judge.json` and `results/addons/llm_exec[_all].jsonl` (latest row per smell wins); the workbook counts a smell removed
 by A8 only from there, and lists manual and out-of-scope steps on its "A8 suggestions" sheet.

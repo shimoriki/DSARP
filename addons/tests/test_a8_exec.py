@@ -127,27 +127,63 @@ def test_finish_judges_a_copy(tmp_path, monkeypatch):
     ws = add / "llm_exec" / "B-1" / "abcd1234"
     (ws / "tree" / "src/main/java/a/A.java").write_text("package a;\nclass A { int x; }\n", encoding="utf-8")
     ex.main(["step", str(ws), "s1", "move_class"])
-    seen = {}
+    seen = []
 
     def fake_measure(repo, plan, base_, out, tests, engine, facades, keep_copy=False):
-        seen.update(repo=Path(repo), patch=Path(plan["patch"]), out=Path(out))
+        seen.append(dict(repo=Path(repo), patch=Path(plan["patch"]).read_bytes(), out=Path(out)))
+        (Path(out) / "work").mkdir(exist_ok=True)
         return {"stage": "judged", "verdict": {"accepted": True, "why": "ok"}}
+    works = []
     monkeypatch.setattr(ex, "measure", fake_measure)
-    monkeypatch.setattr(ex, "prepare", lambda tree, work: {"arcan": None})
+    monkeypatch.setattr(ex, "prepare", lambda tree, work: works.append(Path(work)) or {"arcan": None})
     monkeypatch.setattr(ex, "_baseline_tests", lambda tree, work: {})
     monkeypatch.setattr(ex, "_arcan", lambda d: None)
     monkeypatch.setattr(ex, "_designite_before", lambda tree, work: None)
     head = _log(ws / "tree")
     tree_files = {p: p.read_bytes() for p in (ws / "tree").rglob("*") if p.is_file() and ".git" not in p.parts}
     assert ex.main(["finish", str(ws)]) == 0
-    assert seen["repo"] == base and ws / "tree" not in [seen["repo"], *seen["repo"].parents]
-    assert (ws / "batch.patch").exists() and "+class A { int x; }" in (ws / "batch.patch").read_text(encoding="utf-8")
-    judge = json.loads((ws / "judge.json").read_text(encoding="utf-8"))
+    j1 = ws / "judge-1"
+    assert seen[0]["repo"] == base and ws / "tree" not in [seen[0]["repo"], *seen[0]["repo"].parents]
+    assert seen[0]["out"] == j1 and works == [add / "a8_work" / "base"]
+    assert "+class A { int x; }" in (j1 / "batch.patch").read_text(encoding="utf-8")
+    assert seen[0]["patch"] == (j1 / "batch.patch").read_bytes()          # byte-exact: no CRLF rewriting
+    judge = json.loads((j1 / "judge.json").read_text(encoding="utf-8"))
     assert judge["accepted"] is True and judge["violations"] == []
     rows = [json.loads(l) for l in (add / "llm_exec.jsonl").read_text(encoding="utf-8").splitlines()]
     assert rows[0]["key"] == "s1" and rows[0]["verification_status"] == "unconfirmed"
+    assert rows[0]["judge"] == str(j1)
+    snap = {p: p.read_bytes() for p in j1.rglob("*") if p.is_file()}
+    assert ex.main(["finish", str(ws)]) == 0                               # a second judgement: new folder
+    assert seen[1]["out"] == ws / "judge-2" and {p: p.read_bytes() for p in j1.rglob("*") if p.is_file()} == snap
     assert _log(ws / "tree") == head
     assert tree_files == {p: p.read_bytes() for p in (ws / "tree").rglob("*") if p.is_file() and ".git" not in p.parts}
+
+
+def test_finish_uses_plan_work_dir(tmp_path, monkeypatch):
+    base = _base(tmp_path)
+    add, folder = _answer(tmp_path, base)
+    plan = json.loads((folder / "plan.json").read_text(encoding="utf-8"))
+    plan["base"]["work"] = str(tmp_path / "w")
+    (folder / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    ex.main(["init", str(folder)])
+    ws = add / "llm_exec" / "B-1" / "abcd1234"
+    (ws / "tree" / "src/main/java/a/A.java").write_text("package a;\nclass A { int y; }\n", encoding="utf-8")
+    ex.main(["step", str(ws), "s1", "move_class"])
+    works = []
+    monkeypatch.setattr(ex, "measure", lambda *a, **k: {"stage": "judged", "verdict": {"accepted": False}})
+    monkeypatch.setattr(ex, "prepare", lambda tree, work: works.append(Path(work)) or {"arcan": None})
+    monkeypatch.setattr(ex, "_baseline_tests", lambda tree, work: {})
+    monkeypatch.setattr(ex, "_arcan", lambda d: None)
+    assert ex.main(["finish", str(ws)]) == 0 and works == [tmp_path / "w"]
+
+
+def test_init_ignores_build_output(tmp_path):
+    add, folder = _answer(tmp_path, _base(tmp_path))
+    ex.main(["init", str(folder)])
+    ws = add / "llm_exec" / "B-1" / "abcd1234"
+    (ws / "tree" / "target" / "classes").mkdir(parents=True)
+    (ws / "tree" / "target" / "classes" / "A.class").write_bytes(b"\xca\xfe")
+    assert ex.main(["step", str(ws), "s1", "compile only"]) == 1
 
 
 def test_finish_stops_on_scope_violation(tmp_path, monkeypatch):
@@ -159,7 +195,7 @@ def test_finish_stops_on_scope_violation(tmp_path, monkeypatch):
     ex.main(["step", str(ws), "s1", "extract class"])
     monkeypatch.setattr(ex, "measure", lambda *a, **k: pytest.fail("judged despite a scope violation"))
     assert ex.main(["finish", str(ws)]) == 1
-    judge = json.loads((ws / "judge.json").read_text(encoding="utf-8"))
+    judge = json.loads((ws / "judge-1" / "judge.json").read_text(encoding="utf-8"))
     assert judge["violations"] == ["creates a file outside the plan: src/main/java/z/Z.java"]
 
 

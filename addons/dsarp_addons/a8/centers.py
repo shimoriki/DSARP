@@ -244,20 +244,22 @@ def make_batches(phase1: Dict[str, List[Dict[str, Any]]], phase2: List[Dict[str,
     """Phase 1 batches (one per applied group) first, then phase 2 by center size, largest first."""
     centers = find_centers(facts)
     by_id = {c["id"]: c for c in centers}
+    known = set(_production(facts)[1].values())
+    own = lambda ts: {p for t in ts for p in _member_packages(t)} & known     # a target never loses its package
     out: List[Dict[str, Any]] = []
     for g, ts in phase1.items():
         assigned = assign(ts, centers, facts)
         by_id.update({c["id"]: c for c in centers})
         cid = max(assigned, key=lambda k: (len(assigned[k]), k))
         ops = groups.get(g, [])
-        scope = build_scope(by_id[cid], facts, touched(ops, [])[1])
+        scope = build_scope(by_id[cid], facts, touched(ops, [])[1] | own(ts))
         out.append({"batch": batch_id([t["smell_id"] for t in ts]), "phase": 1, "group": g, "center": by_id[cid],
                     "smells": ts, "scope": scope, "applied_ops": ops})
     assigned = assign(phase2, centers, facts)
     by_id.update({c["id"]: c for c in centers})
     for cid in sorted(assigned, key=lambda k: (-_size(by_id[k]), k)):
-        scope = build_scope(by_id[cid], facts)
         for ts in _split(assigned[cid]):
+            scope = build_scope(by_id[cid], facts, own(ts))
             out.append({"batch": batch_id([t["smell_id"] for t in ts]), "phase": 2, "group": None,
                         "center": by_id[cid], "smells": ts, "scope": scope, "applied_ops": []})
     return out

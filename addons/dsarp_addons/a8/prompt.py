@@ -143,7 +143,8 @@ HEADER = "Plan refactorings for this batch.\nInput:\n"
 
 
 def render(ctx: Dict[str, Any]) -> Tuple[str, List[str]]:
-    """The prompt text; over MAX_PROMPT_CHARS, the least central context is dropped first and each drop recorded."""
+    """The prompt text; over MAX_PROMPT_CHARS, the least central context is dropped first and each drop recorded.
+    The text can still be over budget when even the cycle edges do not fit: the caller must check."""
     ctx = copy.deepcopy(ctx)
     trims: List[str] = []
 
@@ -153,16 +154,33 @@ def render(ctx: Dict[str, Any]) -> Tuple[str, List[str]]:
     def ring_classes(r: str) -> List[str]:
         return sorted(c for c, f in ctx["classes"].items() if f["ring"] == r)
 
-    steps = [("other_edges", "non-cycle class edges", lambda: ctx["other_edges"], ctx["other_edges"].remove),
-             ("ring2", "ring-2 class records", lambda: ring_classes("ring2"), ctx["classes"].pop),
-             ("scattered", "scattered class records", lambda: ring_classes("scattered"), ctx["classes"].pop),
-             ("ring1", "ring-1 class records", lambda: ring_classes("ring1"), ctx["classes"].pop),
-             ("edge_members", "edge member lists", lambda: sorted(ctx["edge_members"]), ctx["edge_members"].pop),
-             ("unused_imports", "unused-import lists", lambda: sorted(ctx["unused_imports"]),
-              ctx["unused_imports"].pop),
-             ("cycle_edges", "cycle edges", lambda: ctx["cycle_edges"], ctx["cycle_edges"].remove)]
+    def on_cycle() -> set:
+        return {x.strip() for e in ctx["cycle_edges"] for x in e.split("->")}
+
+    def core_off_cycle() -> List[str]:
+        keep = on_cycle()
+        return [c for c in ring_classes("core") if c not in keep]
+
+    def long_member_lists() -> List[int]:
+        return [i for i, s in enumerate(ctx["smells"]) if len(s["members"]) > 10]
+
+    def cut_members(i: int) -> None:
+        s = ctx["smells"][i]
+        s["members"] = s["members"][:10] + ["... %d more" % (len(s["members"]) - 10)]
+
+    steps = [("non-cycle class edges", lambda: ctx["other_edges"], ctx["other_edges"].remove),
+             ("ring-2 class records", lambda: ring_classes("ring2"), ctx["classes"].pop),
+             ("scattered class records", lambda: ring_classes("scattered"), ctx["classes"].pop),
+             ("ring-1 class records", lambda: ring_classes("ring1"), ctx["classes"].pop),
+             ("edge member lists", lambda: sorted(ctx["edge_members"]), ctx["edge_members"].pop),
+             ("unused-import lists", lambda: sorted(ctx["unused_imports"]), ctx["unused_imports"].pop),
+             ("core class records not on a cycle edge", core_off_cycle, ctx["classes"].pop),
+             ("smell member lists cut to 10", long_member_lists, cut_members),
+             ("applied operations", lambda: ctx.get("applied_ops", []), ctx.get("applied_ops", []).remove),
+             ("cycle edges", lambda: ctx["cycle_edges"], ctx["cycle_edges"].remove),
+             ("core class records on a cycle edge", lambda: ring_classes("core"), ctx["classes"].pop)]
     t = text()
-    for _, what, items, drop in steps:
+    for what, items, drop in steps:
         n = 0
         while len(t) > MAX_PROMPT_CHARS and items():
             cur = list(items())

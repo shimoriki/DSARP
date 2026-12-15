@@ -158,3 +158,28 @@ def test_parse():
     assert va.parse('{"plans": []}') == []
     assert va.parse("no json here") is None
     assert va.parse('{"plans": [{"steps": [') is None
+
+
+def test_malformed_values_invalid_not_crash():
+    """Review fix: lists where strings belong (and the reverse) make the step invalid instead of crashing."""
+    f = _facts(CYCLE)
+    steps = [_step("s1", op={**MOVE_B, "class": ["b.B"]}),
+             _step("s2", kind="manual", technique="t", description="d", files=[["x"]]),
+             _step("s3", kind="manual", technique="t", description="d", after="s1", creates="a.New"),
+             "not a step"]
+    p = va.validate_plan({"steps": steps}, _batch(f), f)
+    assert [s["status"] for s in p["steps"]] == ["invalid"] * 4
+    assert va.validate_plan({"steps": "nope"}, _batch(f), f)["steps"] == []
+
+
+def test_unsupported_removes_edges_not_counted():
+    f = _facts(CYCLE)
+    st = _step(kind="manual", technique="callback", description="d", removes_edges=["q.Q -> r.R"])
+    p = va.validate_plan({"steps": [st]}, _batch(f), f)
+    assert p["steps"][0]["removes_edges"] == [] and p["prediction"] == {"s1": "none"}
+    assert "dependency not in the code: q.Q -> r.R" in p["unsupported_claims"]
+
+
+def test_parse_object_followed_by_prose():
+    assert va.parse('{"plans": []}\nNote: {braces} in prose') == []
+    assert va.parse('prefix {"x": 1} then {"plans": [{"steps": []}]}') == [{"steps": []}]
