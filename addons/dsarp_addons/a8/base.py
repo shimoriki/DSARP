@@ -106,6 +106,7 @@ def class_facts(tree: Path, services: Dict[str, List[str]]) -> Dict[str, Dict[st
     for t in texts.values():
         reflective.update(FOR_NAME.findall(t))
     out: Dict[str, Dict[str, Any]] = {}
+    supers: Dict[str, str] = {}                         # fqn -> superclass, resolved to an FQN where possible
     for f, text in texts.items():
         rel = f.relative_to(tree).as_posix()
         m = re.search(r"^package\s+([\w.]+)\s*;", text, re.M)
@@ -120,6 +121,11 @@ def class_facts(tree: Path, services: Dict[str, List[str]]) -> Dict[str, Dict[st
             brace = text.find("{", mm.end())
             header = text[mm.start():brace if brace >= 0 else len(text)]
             fqn = "%s.%s" % (pkg, name) if pkg else name
+            ext = re.search(r"\bextends\s+([\w.]+)", header) if kind == "class" else None
+            if ext:
+                sup = ext.group(1)
+                imp = [i for i in IMPORT.findall(text) if i.rsplit(".", 1)[-1] == sup]
+                supers[fqn] = sup if "." in sup else imp[0] if imp else ("%s.%s" % (pkg, sup) if pkg else sup)
             test = _is_test(rel)
             public = "public" in mods
             out[fqn] = {
@@ -133,6 +139,17 @@ def class_facts(tree: Path, services: Dict[str, List[str]]) -> Dict[str, Dict[st
                 "lines": text.count("\n") + 1,
                 "unused_imports": unused, "methods": methods,
             }
+    # inherited Serializable: a repo superclass that is, or a JDK Throwable (shortcut: by name, not by class file)
+    changed = True
+    while changed:
+        changed = False
+        for c, sup in supers.items():
+            if out[c]["serializable"]:
+                continue
+            simple = sup.rsplit(".", 1)[-1]
+            if (out.get(sup, {}).get("serializable")
+                    or (sup not in out and re.fullmatch(r"Throwable|\w*(Exception|Error)", simple))):
+                out[c]["serializable"] = changed = True
     return out
 
 

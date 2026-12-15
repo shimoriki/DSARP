@@ -172,7 +172,9 @@ def validate_plan(raw: Dict[str, Any], batch: Dict[str, Any], facts: Dict[str, A
                 why.append("%s is a test file: list it in test_files" % f)
             elif f not in scope_files:
                 scope_why.append("%s is outside the batch scope" % f)
-        for f in st.get("test_files") or []:
+        st["test_files"] = [fc[f]["file"] if f in fc and fc[f].get("test") else f   # a test class name -> its file
+                            for f in st.get("test_files") or []]
+        for f in st["test_files"]:
             if f not in files or not fc[files[f]].get("test"):
                 why.append("test_files must be existing test files: %s" % f)
         for c in st.get("creates") or []:

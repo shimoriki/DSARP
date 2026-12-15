@@ -183,3 +183,10 @@ def test_unsupported_removes_edges_not_counted():
 def test_parse_object_followed_by_prose():
     assert va.parse('{"plans": []}\nNote: {braces} in prose') == []
     assert va.parse('prefix {"x": 1} then {"plans": [{"steps": []}]}') == [{"steps": []}]
+
+
+def test_test_files_given_as_class_names_resolved():
+    """Live test finding: the model sees test class names, not their paths."""
+    f = _facts(CYCLE, tests={"a.ATest"})
+    p = va.validate_plan({"steps": [_step(op=MOVE_B, test_files=["a.ATest"])]}, _batch(f), f)
+    assert p["steps"][0]["status"] == "valid" and p["steps"][0]["test_files"] == ["src/test/java/a/ATest.java"]

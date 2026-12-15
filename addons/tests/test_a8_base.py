@@ -117,3 +117,19 @@ def test_applied_patches(tmp_path):
     patches, notes = base.applied_patches(res)
     assert patches == [res / "combined" / "plan.patch", add / "a7" / "G-2" / "plan.patch"]
     assert any("facade" in n for n in notes)
+
+
+def test_serializable_inherited(tmp_path):
+    """Live test finding: exceptions are Serializable through Throwable; subclasses of a Serializable repo class too."""
+    src = tmp_path / "src/main/java"
+    files = {"a/MyEx.java": "package a;\npublic class MyEx extends Exception {}\n",
+             "a/SubEx.java": "package a;\npublic class SubEx extends MyEx {}\n",
+             "a/Base.java": "package a;\nimport java.io.Serializable;\npublic class Base implements Serializable {}\n",
+             "b/Child.java": "package b;\nimport a.Base;\npublic class Child extends Base {}\n",
+             "b/Plain.java": "package b;\npublic class Plain extends Object {}\n",
+             "b/Other.java": "package b;\npublic class Other {}\n"}
+    for rel, text in files.items():
+        (src / rel).parent.mkdir(parents=True, exist_ok=True)
+        (src / rel).write_text(text, encoding="utf-8")
+    f = base.class_facts(tmp_path, {})
+    assert [c for c in sorted(f) if f[c]["serializable"]] == ["a.Base", "a.MyEx", "a.SubEx", "b.Child"]

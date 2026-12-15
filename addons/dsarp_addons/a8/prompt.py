@@ -70,7 +70,8 @@ SAFETY RULES.
 STEP SCHEMA (every field on every step):
   {"id": "s1", "kind": "tool"|"manual", "technique": "...", "smells": [smell ids],
    "op": {...} (tool steps only), "description": "what to do, precisely" (manual steps; optional for tool),
-   "files": [existing production files edited, as given in classes.*.file], "test_files": [test files],
+   "files": [existing production files edited, as given in classes.*.file],
+   "test_files": [test files edited mechanically: paths, or test class names when the path is not given],
    "creates": [new type FQNs], "removes_edges": ["a.B -> c.D", ...], "after": [step ids this one needs],
    "evidence": ["a.B -> c.D", ...] (dependencies from the input that justify the step), "rationale": "one sentence"}
 Order the steps for execution; independent steps first.
