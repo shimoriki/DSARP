@@ -128,28 +128,34 @@ def _write_new(path: Path, text: str) -> None:
 def save(plans_dir: Path, batch: Dict[str, Any], prompt: str, answer: str, prompt_sha: str,
          chosen: Optional[Dict[str, Any]], alts: List[Dict[str, Any]], why: str, base: Dict[str, Any],
          limitations: List[str] = (), facts_files: Optional[Dict[str, str]] = None) -> Path:
-    """The answer's folder; an existing folder (same answer) is left as it is."""
+    """The folder of this prompt, answer and validated plan; an existing folder (all three the same) is left as it is,
+    so a cached answer re-validated by a changed validator gets a new folder next to the old one."""
     bdir = plans_dir / batch["batch"]
-    sha = hashlib.sha256((answer or "").encode("utf-8")).hexdigest()[:8]
-    folder = bdir / sha
-    new = not folder.exists()
-    folder.mkdir(parents=True, exist_ok=True)
+    answer_sha = hashlib.sha256((answer or "").encode("utf-8")).hexdigest()[:8]
     files = facts_files if facts_files is not None else batch["scope"]["files"]
     contract = scope_contract(batch, chosen, files)
     lim = list(batch["scope"]["trimmed"]) + list(limitations) + list(base.get("notes", []))
     others = [a for a in alts if a is not chosen]                  # before chosen is copied below
     if chosen is not None:
         chosen = {**chosen, "limitations": lim}
-    _write_new(folder / "prompt.txt", prompt)
-    _write_new(folder / "answer.json", json.dumps({"model": MODEL, "prompt_sha256": prompt_sha, "answer": answer},
-                                                  indent=1))
-    _write_new(folder / "plan.json", json.dumps({
+    plan_json = json.dumps({
         "batch": batch["batch"], "phase": batch["phase"], "group": batch.get("group"), "center": batch["center"],
         "smells": [{k: t.get(k) for k in ("smell_id", "tool", "type", "level", "member_list")} for t in batch["smells"]],
         "applied_ops": batch.get("applied_ops") or [], "base": base,
         "scope": {k: batch["scope"][k] for k in ("core", "ring1", "ring2", "scattered", "files")},
         "scope_contract": contract, "plan": chosen, "alternatives": others,
-        "why": why, "limitations": lim, "verification_status": "draft"}, indent=1, default=list))
+        "why": why, "limitations": lim, "verification_status": "draft"}, indent=1, default=list)
+    sha = answer_sha
+    if (bdir / sha).exists() and ((bdir / sha / "plan.json").read_text(encoding="utf-8") != plan_json
+                                  or (bdir / sha / "prompt.txt").read_text(encoding="utf-8") != prompt):
+        sha = answer_sha + "-" + hashlib.sha256((prompt + plan_json).encode("utf-8")).hexdigest()[:6]
+    folder = bdir / sha
+    new = not folder.exists()
+    folder.mkdir(parents=True, exist_ok=True)
+    _write_new(folder / "prompt.txt", prompt)
+    _write_new(folder / "answer.json", json.dumps({"model": MODEL, "prompt_sha256": prompt_sha, "answer": answer},
+                                                  indent=1))
+    _write_new(folder / "plan.json", plan_json)
     _write_new(folder / "plan.md", render_plan_md(batch, chosen, others, why, base, contract, lim))
     (bdir / "latest.txt").write_text(sha, encoding="utf-8")
     if new:
@@ -158,7 +164,7 @@ def save(plans_dir: Path, batch: Dict[str, Any], prompt: str, answer: str, promp
             counts[s["status"]] += 1
         with (plans_dir / "archive.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "batch": batch["batch"],
-                                "phase": batch["phase"], "answer_sha": sha,
+                                "phase": batch["phase"], "answer_sha": answer_sha, "folder": sha,
                                 "smells": [t["smell_id"] for t in batch["smells"]], "steps_by_status": counts,
                                 "path": str(folder)}) + "\n")
     return folder

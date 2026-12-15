@@ -71,7 +71,7 @@ def test_save_never_overwrites(tmp_path):
 def test_archive_jsonl_line(tmp_path):
     b, folder = _save(tmp_path)
     line = json.loads((tmp_path / "archive.jsonl").read_text(encoding="utf-8").splitlines()[0])
-    assert set(line) == {"ts", "batch", "phase", "answer_sha", "smells", "steps_by_status", "path"}
+    assert set(line) == {"ts", "batch", "phase", "answer_sha", "folder", "smells", "steps_by_status", "path"}
     assert line["steps_by_status"] == {"valid": 2, "out_of_scope": 0, "invalid": 1} and line["smells"] == ["s1"]
 
 
@@ -125,3 +125,18 @@ def test_chosen_plan_not_repeated_as_alternative(tmp_path):
     md = (folder / "plan.md").read_text(encoding="utf-8")
     assert md.count("step s3 (invalid)") == 1
     assert json.loads((folder / "plan.json").read_text(encoding="utf-8"))["alternatives"] == []
+
+
+def test_same_answer_new_validation_gets_new_folder(tmp_path):
+    """Live test finding: re-validating a cached answer with a changed validator must not be lost."""
+    f = _facts()
+    b = _batch(f)
+    first = ar.save(tmp_path, b, "PROMPT", "A", "sha-p", None, [], "no valid step", BASE, [])
+    snap = {p.name: p.read_bytes() for p in first.iterdir()}
+    chosen, plans, w = va.choose([{"steps": [MOVE]}], b, f)
+    second = ar.save(tmp_path, b, "PROMPT", "A", "sha-p", chosen, plans, w, BASE, [])
+    assert second != first and {p.name: p.read_bytes() for p in first.iterdir()} == snap
+    assert json.loads((second / "plan.json").read_text(encoding="utf-8"))["plan"] is not None
+    assert (tmp_path / b["batch"] / "latest.txt").read_text(encoding="utf-8") == second.name
+    lines = [json.loads(l) for l in (tmp_path / "archive.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 2 and lines[0]["answer_sha"] == lines[1]["answer_sha"]
