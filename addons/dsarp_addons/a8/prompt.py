@@ -12,6 +12,7 @@ from ..outcomes import read_csv, verification
 from .base import _jsonl
 
 MAX_PROMPT_CHARS = 120000
+MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 
 GOAL = {
     "cyclic_dependency": "the members must no longer form a dependency cycle",
