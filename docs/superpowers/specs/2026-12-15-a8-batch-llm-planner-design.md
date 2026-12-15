@@ -50,7 +50,8 @@ Goals
 - Every claim in a plan is checked against the code. What fails the check is listed, not silently dropped.
 
 Non-goals (this build)
-- No applying, compiling, gating or detecting. No coding call to the model.
+- No applying, compiling, gating or detecting inside A8's code, and no coding call to the model. Claude's test
+  execution (§5.10) is done by hand, with existing tools.
 - No change to T, its planners, or the gates.
 
 Anti-goals
@@ -270,19 +271,60 @@ All output goes under `results/addons/llm_plans/`:
 - **`addons/scripts/scope_check.py <plan.json> <patch>`**: lists every file a patch touches outside the plan's
   scope contract, and exits non-zero if there is any. It is the guard for the later Claude execution.
 
-### 5.9 Later, not built here: Claude executes a plan
-For each batch, in `index.md` order:
-1. take a fresh copy of the base tree;
-2. follow `plan.md` step by step, compiling after each step;
-3. produce a patch;
-4. run `scope_check.py`;
-5. judge the patch through the existing gates and detectors.
+### 5.9 Plan archive (every AI plan is kept)
+- Each model call saves three files: the exact prompt (`prompt.txt`), the raw answer (`answer.json`, including
+  the model name and the prompt sha256), and the validated plan (`plan.json`, `plan.md`).
+- **Plans are never overwritten.**
+  - Each answer lives in `<batch>/<answer sha256, 8 chars>/`, and `<batch>/latest.txt` names the current one.
+  - A rerun with a cache hit reuses the same folder. A new answer gets a new folder; old folders stay.
+- Each saved plan appends one line to `results/addons/llm_plans/archive.jsonl`: timestamp, batch, phase, answer
+  sha, smells, step counts by status, and path.
+
+### 5.10 Test execution by Claude, on a tree that is never discarded
+For testing now, Claude may execute a plan directly. The changed tree is protected until every step has been
+applied and judged:
+
+- **Workspace:** `results/addons/llm_exec/<batch>/<answer sha>/tree`, a git repository.
+  1. It is created once from the base tree, with commit 0 = "base".
+  2. Each step is one commit: `step <id>: <technique>`.
+  3. A step that fails its check is reverted with `git revert` or a reset to the previous step commit, inside the
+     same repository. The workspace is never deleted.
+- **No A8 code, and no rerun, ever deletes or rewrites an `llm_exec` folder.**
+  - `run()` refuses to write into an existing workspace.
+  - The gates judge a copy (`measure` makes its own working copy), never the workspace itself.
+  - Only the user removes a workspace, by hand.
+- **When all steps are done:**
+  1. `git diff base..HEAD` is the patch, saved as `llm_exec/<batch>/<sha>/batch.patch`;
+  2. `scope_check.py` runs on it;
+  3. it is judged through `measure` with `{"patch": ...}` plus Arcan and Designite;
+  4. the result goes to `llm_exec/<batch>/<sha>/judge.json` and a row in `results/addons/llm_exec.jsonl`.
+- An executed plan's smells get `verification_status` from the judge result. Plans not executed stay `draft`.
+
+### 5.11 All-smells mode (one repo at a time, for testing)
+- `py -m dsarp_addons.llm_planner <run root> --all` plans **every** smell of that one repo in batches, not only
+  the unsolved ones.
+- **Targets:** every `keep` smell in `results/addons/outcomes.csv`. If the add-ons have not run there, it reads
+  T's `results/smells.csv` and triage output instead. Smells triage dropped (test-only, not reproduced) are
+  listed in `index.md` with the drop reason, not planned.
+- **Base tree:** the clean tree, without the pipeline's changes, because the pipeline's own smells are being
+  planned too. No phase 1. Batching is the phase 2 center logic.
+- **Output:** `results/addons/llm_plans_all/`, with the same files, archive and execution workspace rules
+  (`llm_exec_all/`). It never mixes with the targeted run's outputs.
+- One repo per command. The `<run root>` decides the repo.
+
+### 5.12 Later: Claude executes final plans
+Same procedure as §5.10, for the plans the user chooses, in `index.md` order. Nothing outside the plan's scope
+contract is touched.
 
 ## 6. Decided by the user
 - T's operations are in the technique set. Techniques beyond the tools are planned too.
 - Plans only for now; Claude executes them later, inside each plan's scope.
 - Phase 1 plans build on the changes the pipeline executed. Phase 2 plans cover the rest, grouped around an SCC or
   a center, with a wide scope that reaches scattered dependencies.
+- Every AI plan is saved.
+- For testing, Claude may execute plans now. The changed tree must never be lost, deleted or discarded before all
+  changes are applied (and judged).
+- An all-smells mode plans every smell of one repo in batches, for testing, one repo at a time.
 
 ## 7. Calls made by the designer (builder may revisit)
 1. **Base tree:** T's combined patch, plus accepted A4/A7 patches.
@@ -311,6 +353,9 @@ For each batch, in `index.md` order:
   - validation of each step kind, including out-of-scope and dependent-invalid steps;
   - plan.md rendering;
   - `scope_check.py`;
+  - the plan archive (no overwrite; a new answer gets a new folder; `archive.jsonl`);
+  - workspace protection (`run()` refuses an existing `llm_exec` folder; nothing deletes it);
+  - `--all` target selection and its separate output folders;
   - the cache;
   - a missing key.
 - **Dry run on `run\apache-commons-cli-fixed`** with a stub model, into a side folder: must show phase 1 (group
