@@ -1,81 +1,141 @@
+"""A8 entry point: targeted run (phase 1 + phase 2) and --all run, with a stub model and synthetic facts."""
+import csv
 import json
+from pathlib import Path
 
 import pytest
 
 from dsarp_addons import llm_planner as lp
 
-# a <-> b package cycle through a.A -> b.B -> a.C; c is a neighbour of b; d is unrelated
-EDGES = {("a.A", "b.B"), ("b.B", "a.C"), ("b.B", "c.D"), ("c.D", "c.E"), ("d.F", "d.G")}
-CYCLE = {"smell_id": "s1", "tool": "arcan", "type": "cyclic_dependency", "level": "package",
-         "severity": "1", "members": ["a", "b"]}
-ok = lambda cls, dest: True
-never = lambda consumer, impl, moved: None
+EDGES = {("a.A", "b.B"), ("b.B", "a.A"), ("c.C", "d.D"), ("d.D", "c.C")}
+COLS = ["smell_id", "tool", "type", "level", "severity", "decision", "reason", "members", "group_id",
+        "t_label", "t_why", "final_label", "failed_gate", "arcan", "designite"]
 
 
-def test_context_lists_related_packages_and_their_dependencies():
-    ctx = lp.context(CYCLE, EDGES, lambda p: [c for e in EDGES for c in e if c.startswith(p + ".")])
-    assert list(ctx["packages"]) == ["a", "b", "c"]                  # d shares no dependency with the smell
-    assert ctx["class_dependencies"][:2] == ["a.A -> b.B", "b.B -> a.C"]   # the smell's own first
-    assert "d.F -> d.G" not in ctx["class_dependencies"]
+def _facts(tree, work):
+    cl = {c: {"package": c[0], "file": "src/main/java/%s/%s.java" % (c[0], c[2]), "test": False, "public": True,
+              "abstract": False, "serializable": False, "reflective": False, "api": True, "lines": 5,
+              "unused_imports": [], "methods": ["run"]} for c in ("a.A", "b.B", "c.C", "d.D")}
+    return {"edges": set(EDGES), "classes": cl, "services": {}}
 
 
-def test_parse_reads_fenced_json_and_ignores_prose():
-    answer = 'Sure.\n```json\n{"plans": [{"operations": [["move", "a.C", "b"]]}]}\n```'
-    assert lp.parse(answer) == [{"operations": [["move", "a.C", "b"]]}]
-    assert lp.parse("no json here") == [] and lp.parse('{"plans": 3}') == [] and lp.parse("{bad") == []
+def _root(tmp: Path, removed_s3=True) -> Path:
+    root = tmp / "run"
+    res = root / "results"
+    add = res / "addons"
+    (add / "tree" / "src").mkdir(parents=True)
+    (add / "tree" / "src" / "x.txt").write_text("x", encoding="utf-8")
+    rows = [
+        {"smell_id": "s1", "type": "cyclic_dependency", "members": json.dumps(["a", "b"]), "final_label": "no_plan"},
+        {"smell_id": "s2", "type": "cyclic_dependency", "members": json.dumps(["c", "d"]), "final_label": "no_plan"},
+        {"smell_id": "s3", "type": "cyclic_dependency", "members": json.dumps(["c", "d"]),
+         "final_label": "removed" if removed_s3 else "no_plan"},
+    ]
+    with (add / "outcomes.csv").open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=COLS)
+        w.writeheader()
+        for r in rows:
+            w.writerow({**{k: "" for k in COLS}, "tool": "arcan", "level": "package", "decision": "keep", **r})
+    (res / "combined").mkdir()
+    (res / "combined" / "combined.json").write_text(json.dumps({"selected": ["G-1"]}), encoding="utf-8")
+    (res / "combined" / "operations.json").write_text(json.dumps(
+        [{"op": "move_class", "class": "a.Z", "from_package": "z", "to_package": "a"}]), encoding="utf-8")
+    return root
 
 
-def test_validate_keeps_only_operations_the_code_allows():
-    raw = {"operations": [["move", "a.C", "b"], ["move", "x.Nope", "b"], ["move", "a.A", "d"],
-                          ["invert", "a", "b.B"], ["invert", "c", "a.A"], ["delete", "a.A", "b"]]}
-    ops, bad = lp.validate(raw, EDGES, {"a", "b", "c"}, ok, never)
-    assert ops == {"moves": [["a.C", "b"]], "inversions": [["a", "b.B"]]}
-    assert [b.split(": ", 1)[1] for b in bad] == ["unknown class", "target package not related to the smell",
-                                                  "the package does not depend on that class", "unknown operation"]
-    _, bad = lp.validate({"operations": [["move", "a.C", "b"]]}, EDGES, {"a", "b"}, lambda c, d: False, never)
-    assert "move not allowed" in bad[0]
-    _, bad = lp.validate({"operations": [["move", "a.C", "b"]]}, EDGES, {"a", "b"}, ok, never, {"a.C"})
-    assert bad == ["move a.C b: refused by Spoon"]
+ANSWER = json.dumps({"plans": [{"steps": [{
+    "id": "s1", "kind": "tool", "technique": "move class", "smells": [], "files": [], "test_files": [],
+    "creates": [], "removes_edges": [], "after": [], "evidence": [], "rationale": "r",
+    "op": {"op": "move_class", "class": "b.B", "from_package": "b", "to_package": "a"}}]}]})
 
 
-def test_choose_drops_plans_that_keep_the_cycle_and_records_false_evidence():
-    cands = [{"operations": [["move", "c.D", "b"]], "evidence": ["b.B -> c.D", "a.X -> b.Y"]},   # cycle stays
-             {"operations": [["move", "a.C", "b"]], "evidence": ["b.B -> a.C"]}]                  # cycle goes
-    plan, why, log = lp.choose(cands, CYCLE, EDGES, {"a", "b", "c"}, ok, never)
-    assert log[0]["rejected"] == "predicted not to shrink the cycle"
-    assert log[0]["unsupported_claims"] == ["dependency not in the code: a.X -> b.Y"]
-    assert plan["moves"] == [["a.C", "b"]] and plan["predicted_left"] == 0 and plan["size"] == 2
-    assert lp.choose([], CYCLE, EDGES, {"a", "b"}, ok, never)[1] == "the model proposed no plan"
-
-
-def test_choose_refuses_a_plan_that_creates_a_new_package_cycle():
-    god = {**CYCLE, "type": "god_component", "members": ["c"]}
-    plan, why, log = lp.choose([{"operations": [["move", "c.E", "a"]]}], god, EDGES | {("a.A", "c.D")},
-                               {"a", "c"}, ok, never)
-    assert plan is None and log[0]["rejected"] == "predicted to create a new package cycle"
-
-
-def test_targets_skip_dropped_solved_and_a5_solved_smells(tmp_path):
-    rows = [("s1", "keep", "no_plan"), ("s2", "keep", "removed"), ("s3", "drop", "not_applicable"),
-            ("s4", "keep", "gate_fail:build"), ("s5", "keep", "unchanged")]
-    (tmp_path / "outcomes.csv").write_text("smell_id,decision,final_label\n" +
-                                           "".join("%s,%s,%s\n" % r for r in rows), encoding="utf-8")
-    (tmp_path / "o_fallback.jsonl").write_text(json.dumps({"key": "s4", "accepted": True, "final": "removed"}) +
-                                               "\n", encoding="utf-8")
-    assert [s["smell_id"] for s in lp.targets(tmp_path)] == ["s1", "s5"]
-
-
-def test_answers_are_cached_per_prompt(tmp_path):
+@pytest.fixture
+def setup(monkeypatch):
+    monkeypatch.setattr(lp, "load_facts", _facts)
+    monkeypatch.setattr(lp, "applied_patches", lambda res: ([], []))
     calls = []
-    ask = lambda text: calls.append(text) or '{"plans": []}'
-    cache = tmp_path / "answer.json"
-    assert lp.ask_cached("p1", ask, cache) == '{"plans": []}'
-    assert lp.ask_cached("p1", ask, cache) == '{"plans": []}' and calls == ["p1"]
-    lp.ask_cached("p2", ask, cache)
-    assert calls == ["p1", "p2"]                                       # a changed prompt asks again
+
+    def stub(prompt):
+        calls.append(prompt)
+        return ANSWER
+    return stub, calls
 
 
-def test_model_call_needs_the_key(monkeypatch):
+def _rows(path):
+    return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_run_targeted_writes_plans_and_rows(tmp_path, setup):
+    stub, calls = setup
+    root = _root(tmp_path)
+    plans = lp.run(root, ask=stub)
+    add = root / "results" / "addons"
+    assert plans == add / "llm_plans" and (add / "a8_base" / ".a8_base.json").exists()
+    rows = {r["key"]: r for r in _rows(add / "llm_fallback.jsonl")}
+    assert set(rows) == {"s1", "s2"}                          # s3 was removed already
+    assert rows["s1"]["phase"] == 1 and rows["s2"]["phase"] == 2 and len(calls) == 2
+    for r in rows.values():
+        assert r["planner"] == "llm" and r["stage"] in ("planned", "no_plan") and r["batch"].startswith("B-")
+        for k in ("evidence_used", "unsupported_claims", "edge_direction_status", "limitations"):
+            assert k in r
+        assert r["verification_status"] == "draft"
+    assert rows["s1"]["stage"] == "planned" and Path(rows["s1"]["plan"]).exists()
+    assert len((plans / "archive.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+    assert (plans / "index.md").exists()
+
+
+def test_run_all_mode_separate_outputs(tmp_path, setup):
+    stub, calls = setup
+    root = _root(tmp_path)
+    plans = lp.run(root, ask=stub, all_smells=True)
+    add = root / "results" / "addons"
+    assert plans == add / "llm_plans_all" and not (add / "llm_plans").exists()
+    assert not (add / "a8_base").exists() and not (add / "llm_fallback.jsonl").exists()
+    rows = _rows(add / "llm_fallback_all.jsonl")
+    assert {r["key"] for r in rows} == {"s1", "s2", "s3"} and {r["phase"] for r in rows} == {2}
+    plan = json.loads(next(plans.glob("B-*/*/plan.json")).read_text(encoding="utf-8"))
+    assert plan["base"]["tree"] == str(add / "tree")
+
+
+def test_model_error_mid_run(tmp_path, setup):
+    stub, calls = setup
+    root = _root(tmp_path)
+    n = []
+
+    def flaky(prompt):
+        n.append(1)
+        if len(n) == 2:
+            raise RuntimeError("endpoint down")
+        return ANSWER
+    with pytest.raises(RuntimeError, match="endpoint down"):
+        lp.run(root, ask=flaky)
+    plans = root / "results" / "addons" / "llm_plans"
+    assert len((plans / "archive.jsonl").read_text(encoding="utf-8").splitlines()) == 1
+    lp.run(root, ask=stub)
+    assert len(calls) == 1                                    # batch 1 came from the cache
+    assert len((plans / "archive.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_unparseable_answer_is_no_plan(tmp_path, setup):
+    root = _root(tmp_path)
+    lp.run(root, ask=lambda p: "I cannot answer")
+    rows = _rows(root / "results" / "addons" / "llm_fallback.jsonl")
+    assert {r["stage"] for r in rows} == {"no_plan"} and {r["why"] for r in rows} == {"unparseable answer"}
+
+
+def test_ask_cached(tmp_path):
+    calls = []
+    ask = lambda p: calls.append(p) or "A"
+    c = tmp_path / "cache.json"
+    a1 = lp.ask_cached("P", ask, c)
+    a2 = lp.ask_cached("P", ask, c)
+    assert a1 == a2 and a1[0] == "A" and len(calls) == 1
+    assert lp.ask_cached("Q", ask, c)[0] == "A" and len(calls) == 2
+
+
+def test_missing_key_exits(tmp_path, monkeypatch):
     monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
-    with pytest.raises(RuntimeError, match="NVIDIA_API_KEY"):
+    with pytest.raises(SystemExit, match="NVIDIA_API_KEY is not set"):
+        lp.main([str(tmp_path)])
+    with pytest.raises(RuntimeError, match="NVIDIA_API_KEY is not set"):
         lp.nemotron("hi")
