@@ -118,3 +118,10 @@ def test_index_order(tmp_path):
     assert md.index(batches[0]["batch"]) < md.index(batches[1]["batch"]) and batches[0]["phase"] == 1
     assert "d1" in md and "test code only" in md
     assert "shares scope with" in md
+
+
+def test_chosen_plan_not_repeated_as_alternative(tmp_path):
+    _, folder = _save(tmp_path)
+    md = (folder / "plan.md").read_text(encoding="utf-8")
+    assert md.count("step s3 (invalid)") == 1
+    assert json.loads((folder / "plan.json").read_text(encoding="utf-8"))["alternatives"] == []

@@ -106,7 +106,7 @@ def render_plan_md(batch: Dict[str, Any], plan: Optional[Dict[str, Any]], alts: 
             lines.append("- Warning: the simulation predicts a new package cycle.")
     lines += ["- Judge: `py scripts/a8_exec.py finish <workspace>` (scope check, every gate, Arcan, Designite).", "",
               "## Not addressed and invalid", ""]
-    for p in ([plan] if plan else []) + [a for a in alts if a is not plan]:
+    for p in ([plan] if plan else []) + list(alts):
         for s in p["steps"]:
             if s["status"] != "valid":
                 lines.append("- step %s (%s): %s" % (s["id"], s["status"], "; ".join(s["reasons"])))
@@ -135,6 +135,7 @@ def save(plans_dir: Path, batch: Dict[str, Any], prompt: str, answer: str, promp
     files = facts_files if facts_files is not None else batch["scope"]["files"]
     contract = scope_contract(batch, chosen, files)
     lim = list(batch["scope"]["trimmed"]) + list(limitations) + list(base.get("notes", []))
+    others = [a for a in alts if a is not chosen]                  # before chosen is copied below
     if chosen is not None:
         chosen = {**chosen, "limitations": lim}
     _write_new(folder / "prompt.txt", prompt)
@@ -145,9 +146,9 @@ def save(plans_dir: Path, batch: Dict[str, Any], prompt: str, answer: str, promp
         "smells": [{k: t.get(k) for k in ("smell_id", "tool", "type", "level", "member_list")} for t in batch["smells"]],
         "applied_ops": batch.get("applied_ops") or [], "base": base,
         "scope": {k: batch["scope"][k] for k in ("core", "ring1", "ring2", "scattered", "files")},
-        "scope_contract": contract, "plan": chosen, "alternatives": [a for a in alts if a is not chosen],
+        "scope_contract": contract, "plan": chosen, "alternatives": others,
         "why": why, "limitations": lim, "verification_status": "draft"}, indent=1, default=list))
-    _write_new(folder / "plan.md", render_plan_md(batch, chosen, alts, why, base, contract, lim))
+    _write_new(folder / "plan.md", render_plan_md(batch, chosen, others, why, base, contract, lim))
     (bdir / "latest.txt").write_text(sha, encoding="utf-8")
     if new:
         counts = {k: 0 for k in STATUSES}
