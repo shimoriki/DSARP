@@ -1,4 +1,4 @@
-# Add-ons A0-A5, A7 on one finished baseline run: judge (baseline validity, final gates, Designite/Arcan
+# Add-ons A0-A5, A7, A8 on one finished baseline run: judge (baseline validity, final gates, Designite/Arcan
 # confirmation, labels), A7 test-path repair of rejected patches, then facades on accepted API-breaking patches,
 # then our planner where T has no plan.
 # Usage: run_addons.ps1 <name>     Output: C:\Users\Rohit\dsarp-runs\final-e2e\<name>\results\addons\
@@ -16,7 +16,8 @@ Set-Location 'C:\Users\Rohit\PycharmProjects\dsarp-unified'
 foreach ($step in @(@('judge', @('-m', 'dsarp_addons.judge', $root)),
                     @('a7', @('-m', 'dsarp_addons.testpath', $root)),
                     @('facades', @('-m', 'dsarp_addons.fallbacks', 'facades', $root)),
-                    @('oplanner', @('-m', 'dsarp_addons.fallbacks', 'oplanner', $root)))) {
+                    @('oplanner', @('-m', 'dsarp_addons.fallbacks', 'oplanner', $root)),
+                    @('llmplanner', @('-m', 'dsarp_addons.llm_planner', $root)))) {
   $t0 = Get-Date
   py @($step[1]) *> "$root\addons_$($step[0]).log"
   "{0}: exit {1}, {2:n0}s" -f $step[0], $LASTEXITCODE, ((Get-Date) - $t0).TotalSeconds | Tee-Object -Append "$root\addons_stages.txt"

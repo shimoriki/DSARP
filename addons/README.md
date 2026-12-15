@@ -14,11 +14,12 @@ this `addons/` folder.
 | A5 | `dsarp_addons/fallbacks.py oplanner` | Own planner for smells T has no plan for |
 | A6 | `scripts/build_workbook.py` | Baseline (T alone) vs final (T + add-ons) workbook: `final_vs_baseline.xlsx` |
 | A7 | `dsarp_addons/testpath.py` | Moves T's misplaced test/main files back into Maven source roots, then re-judges |
+| A8 | `dsarp_addons/llm_planner.py` | LLM (NVIDIA Nemotron) plans the kept smells nobody solved, from their related packages; validated against the code, judged by A1 + A2 |
 
 ## Run
 
     scripts/run_baseline.ps1 <repo>     # T end to end
-    scripts/run_addons.ps1 <repo>       # judge, a7, facades, oplanner
+    scripts/run_addons.ps1 <repo>       # judge, a7, facades, oplanner, llmplanner (A8 needs NVIDIA_API_KEY)
     py scripts/build_workbook.py
 
 Needs `PYTHONPATH=<this addons folder>;<dsarp-unified>` (gates, Arcan adapter and planners come from dsarp-unified)

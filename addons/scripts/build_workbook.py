@@ -97,7 +97,8 @@ def plan_rows(repo: str, res: Path, ofall):
                      bool(verdict.get("accepted"))])
     for (r_, key), o in ofall.items():
         if r_ == repo and o.get("stage") != "no_plan":
-            rows.append([repo, key, "O", o.get("outcome", ""), "", "", False, o.get("stage", ""),
+            rows.append([repo, key, o.get("planner", "O"), o.get("outcome") or o.get("final", ""), "", "", False,
+                         o.get("stage", ""),
                          o.get("failed_gate") or "", (o.get("why") or "")[:200], "", bool(o.get("accepted"))])
     return rows
 
@@ -149,6 +150,13 @@ ADDONS = [
      "A1 + A2, and its verdict replaces the original. Also re-runs Designite after for any accepted plan whose "
      "Designite after-run failed (licence server error).", "verify/<group>/plan.patch, judge.jsonl",
      "addons/a7/<group>/plan.patch, a7.jsonl", "removed via A7 repair"),
+    ("A8 LLM planner", "Many kept smells stay unsolved: T and A5 have no plan, or their plan is rejected or changes "
+     "nothing.",
+     "For each such smell, NVIDIA Nemotron sees the smell, its related packages and their class dependencies and "
+     "proposes moves and inversions. Every operation is checked against the code and simulated (no new package "
+     "cycle); Spoon checks legality; the plan is judged by A1 + A2 like any other. The model never decides.",
+     "outcomes.csv, o_fallback.jsonl", "addons/llm_fallback.jsonl, addons/llm/<smell>/answer.json",
+     "removed via O / LLM planner"),
 ]
 
 # Changes made in this round, with the evidence that forced each one.
@@ -201,7 +209,7 @@ def explain_sheets(wb, n_repos: int) -> None:
         ("Severity reduced, smell still present", s("F"), s("J"),
          "Fewer members flagged, a shorter cycle, or a lower Designite measure. Not counted as removed."),
         ("  removed thanks to A7 test-path repair", "", s("K"), "T's plan, fixed by A7."),
-        ("  removed thanks to A5 O-planner", "", s("L"), "Smells T had no plan for."),
+        ("  removed thanks to A5 O-planner / A8 LLM planner", "", s("L"), "Smells T did not solve."),
         ("T claims removed (not verified)", s("M"), "", "T's status 'removed' from its model; for reference only."),
     ]
     for i, (name, b, f, how) in enumerate(rows, start=2):
@@ -263,10 +271,15 @@ def main(out: Path) -> None:
         stages.append([repo] + [st.get(s, "not run") for s in
                                 ("checkout", "ingest", "model", "triage", "learn", "plan", "explain", "prepare-build",
                                  "baseline", "align", "verify", "loop", "combine", "report",
-                                 "addon judge", "addon a7", "addon facades", "addon oplanner")])
+                                 "addon judge", "addon a7", "addon facades", "addon oplanner",
+                                 "addon llmplanner")])
         add = d / "results" / "addons"
         for r in jsonl(add / "o_fallback.jsonl"):
             ofall[(repo, r["key"])] = r
+        for r in jsonl(add / "llm_fallback.jsonl"):      # A8 runs only where A5 did not succeed
+            prev = ofall.get((repo, r["key"])) or {}
+            if not (prev.get("accepted") and prev.get("final") in ("removed", "reduced")):
+                ofall[(repo, r["key"])] = r
         for r in jsonl(add / "facades.jsonl"):
             facades.append([repo, r["group_id"], r.get("stage"), r.get("accepted"), r.get("api_without"),
                             r.get("api_with"), r.get("fallback"), r.get("failed_gate") or r.get("why", "")])
@@ -294,7 +307,8 @@ def main(out: Path) -> None:
                                    "final_reduced": (r.get("severity_reduced") == "True"
                                                      or (o_ok and o.get("final") == "reduced")),
                                    "removed_by": ("T+A7" if r.get("a7_repaired") else "T") if t_removed else
-                                                 ("O" if o_ok and o.get("final") == "removed" else "")})
+                                                 (o.get("planner", "O") if o_ok and o.get("final") == "removed"
+                                                  else "")})
         plans.extend(plan_rows(repo, d / "results", ofall))
 
     # 300-smell mix: sampled smell -> T triaged smell
@@ -330,12 +344,14 @@ def main(out: Path) -> None:
     rows = []
     for (repo, typ, level, members), ss in removed.items():
         s = ss[0]
-        if s["removed_by"] == "O":
+        if s["removed_by"] in ("O", "LLM"):
             o = ofall[(repo, s["smell_id"])]
             # O's trial outcome is Arcan's re-run; Designite overrides it only when its after-run worked
             by = "designite" if o.get("designite") else "arcan"
-            change = "O-planner moved " + ", ".join("%s to %s" % (c.rsplit(".", 1)[-1], p)
-                                                    for c, p in (o.get("ops") or {}).get("moves", []))
+            ops = o.get("ops") or {}
+            change = "%s-planner moved " % s["removed_by"] + ", ".join(
+                ["%s to %s" % (c.rsplit(".", 1)[-1], p) for c, p in ops.get("moves", [])] +
+                ["inverted %s -> %s" % (p, c.rsplit(".", 1)[-1]) for p, c in ops.get("inversions") or []])
             baseline = "no: T had no plan"
         else:
             by = s["decided_by"]
@@ -370,7 +386,7 @@ def main(out: Path) -> None:
             "BASELINE plans executable", "BASELINE smells removed", "BASELINE severity reduced (not removed)",
             "FINAL plans executable", "FINAL smells removed", "of which in production code",
             "FINAL severity reduced (not removed)",
-            "removed via A7 repair", "removed via O planner", "T claims removed (unverified)"]
+            "removed via A7 repair", "removed via O / LLM planner", "T claims removed (unverified)"]
     summ.append(head)
     for c in summ[1]:
         c.font, c.fill, c.alignment = BOLD, HEAD, Alignment(wrap_text=True)
@@ -390,7 +406,7 @@ def main(out: Path) -> None:
                      "=COUNTIFS(%s,%s,%s,TRUE,%s,\"yes\")" % (R, crit, rng(L["final_removed"]), rng(L["production"])),
                      "=" + f("final_reduced", "TRUE"),
                      "=" + f("removed_by", '"T+A7"'),
-                     "=" + f("removed_by", '"O"'),
+                     "=" + f("removed_by", '"O"') + "+" + f("removed_by", '"LLM"'),
                      "=" + f("t_claims_removed", "TRUE")])
     for row in summ.iter_rows(min_row=2):
         for c in row:
@@ -431,7 +447,8 @@ def main(out: Path) -> None:
     explain_sheets(wb, len(REPOS))
     sheet(wb, "Stages",["repo", "checkout", "ingest", "model", "triage", "learn", "plan", "explain", "prepare-build",
                          "baseline", "align", "verify", "loop", "combine", "report",
-                         "add-on judge", "A7 testpath", "A4 facades", "A5 O-planner"], stages, [24] + [16] * 18)
+                         "add-on judge", "A7 testpath", "A4 facades", "A5 O-planner", "A8 LLM planner"], stages,
+          [24] + [16] * 19)
     wb.save(out)
     print(out, len(smells), "smells,", len(mix), "mix rows")
 
