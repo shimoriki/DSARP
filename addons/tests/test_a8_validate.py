@@ -190,3 +190,12 @@ def test_test_files_given_as_class_names_resolved():
     f = _facts(CYCLE, tests={"a.ATest"})
     p = va.validate_plan({"steps": [_step(op=MOVE_B, test_files=["a.ATest"])]}, _batch(f), f)
     assert p["steps"][0]["status"] == "valid" and p["steps"][0]["test_files"] == ["src/test/java/a/ATest.java"]
+
+
+def test_move_into_new_subpackage_allowed():
+    """Live test finding: splitting a package into a new subpackage is valid; an unrelated new package is not."""
+    f = _facts(CYCLE)
+    sub = va.validate_plan({"steps": [_step(op={**MOVE_B, "to_package": "a.split"})]}, _batch(f), f)
+    assert sub["steps"][0]["status"] == "valid" and "creates new package a.split" in sub["steps"][0]["reasons"]
+    far = va.validate_plan({"steps": [_step(op={**MOVE_B, "to_package": "zz.qq"})]}, _batch(f), f)
+    assert far["steps"][0]["status"] == "invalid"

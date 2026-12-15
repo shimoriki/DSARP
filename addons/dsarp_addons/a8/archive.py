@@ -63,6 +63,8 @@ def _steps_md(plan: Dict[str, Any]) -> List[str]:
                 out.append("- %s: %s" % (label, ", ".join("`%s`" % x for x in s[k])))
         if s.get("rationale"):
             out.append("- Why: %s" % s["rationale"])
+        if s.get("reasons"):
+            out.append("- Note: %s" % "; ".join(s["reasons"]))
         out.append("")
     return out
 

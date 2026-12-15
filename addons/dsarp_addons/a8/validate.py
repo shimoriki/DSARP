@@ -71,8 +71,17 @@ def _callers(owner: str, name: str, facts: Dict[str, Any], tree: Path) -> List[s
     return out
 
 
+def _new_package(p: str, packages: Set[str], notes: List[str]) -> bool:
+    """A package that does not exist yet but whose parent does: splitting a package into a subpackage."""
+    if "." in p and p.rsplit(".", 1)[0] in packages:
+        notes.append("creates new package %s" % p)
+        return True
+    return False
+
+
 def _check_op(op: Dict[str, Any], facts: Dict[str, Any], classes: Set[str], packages: Set[str],
-              tree: Optional[Path]) -> List[str]:
+              tree: Optional[Path], notes: Optional[List[str]] = None) -> List[str]:
+    notes = [] if notes is None else notes
     name = op.get("op")
     if name not in OPS:
         return ["unknown tool operation %r" % name]
@@ -91,7 +100,7 @@ def _check_op(op: Dict[str, Any], facts: Dict[str, Any], classes: Set[str], pack
         c = op["class"]
         if c in fc and fc[c]["package"] != op["from_package"]:
             why.append("%s is in %s, not %s" % (c, fc[c]["package"], op["from_package"]))
-        if op["to_package"] not in packages:
+        if op["to_package"] not in packages and not _new_package(op["to_package"], packages, notes):
             why.append("unknown package %s" % op["to_package"])
         if fc.get(c, {}).get("serializable"):
             why.append("%s is Serializable: moving it changes its serialized form" % c)
@@ -108,7 +117,7 @@ def _check_op(op: Dict[str, Any], facts: Dict[str, Any], classes: Set[str], pack
             cls, n = _member(m)
             if cls != op["provider"] or n not in fc.get(cls, {}).get("methods", []):
                 why.append("unknown method %s" % m)
-        if op["interface_package"] not in packages:
+        if op["interface_package"] not in packages and not _new_package(op["interface_package"], packages, notes):
             why.append("unknown package %s" % op["interface_package"])
     elif name == "remove_unused_import":
         if op["import"] not in fc.get(op["class"], {}).get("unused_imports", []):
@@ -155,7 +164,8 @@ def validate_plan(raw: Dict[str, Any], batch: Dict[str, Any], facts: Dict[str, A
                 why.append("depends on unknown or later step %s" % dep)
         if kind == "tool":
             op = st.get("op") if isinstance(st.get("op"), dict) else {}
-            why += _check_op(op, facts, classes, packages, tree)
+            notes: List[str] = []
+            why += _check_op(op, facts, classes, packages, tree, notes)
             for k in OP_CLASSES.get(op.get("op"), ()):
                 f = fc.get(op.get(k), {}).get("file") if isinstance(op.get(k), str) else None
                 if f and f not in scope_files:
@@ -192,7 +202,7 @@ def validate_plan(raw: Dict[str, Any], batch: Dict[str, Any], facts: Dict[str, A
                 unsupported.append("dependency not in the code: %s" % e)
         st["removes_edges"] = [e for e in st.get("removes_edges") or [] if _edge_pair(e) in facts["edges"]]
         st["status"] = "invalid" if why else "out_of_scope" if scope_why else "valid"
-        st["reasons"] = why + scope_why
+        st["reasons"] = why + scope_why + (notes if kind == "tool" else [])
         if why:
             unsupported += ["step %s: %s" % (sid, w) if not w.startswith(("unknown class", "op keys")) else w
                             for w in why]
@@ -200,6 +210,7 @@ def validate_plan(raw: Dict[str, Any], batch: Dict[str, Any], facts: Dict[str, A
             for c in st.get("creates") or []:
                 classes.add(c)
                 packages.add(_pkg(c))
+            packages.update(n.rsplit(" ", 1)[1] for n in (notes if kind == "tool" else []))
         status[sid] = st["status"]
         steps.append(st)
     prediction, novel = predict(steps, batch, facts)
