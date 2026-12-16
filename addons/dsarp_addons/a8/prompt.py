@@ -163,7 +163,9 @@ def render(ctx: Dict[str, Any]) -> Tuple[str, List[str]]:
         return [c for c in ring_classes("core") if c not in keep]
 
     def long_member_lists() -> List[int]:
-        return [i for i, s in enumerate(ctx["smells"]) if len(s["members"]) > 10]
+        # a cut list is 10 members + "... N more" (11 entries): never cut it again, or the loop never ends
+        return [i for i, s in enumerate(ctx["smells"])
+                if len(s["members"]) > 10 and not str(s["members"][-1]).startswith("... ")]
 
     def cut_members(i: int) -> None:
         s = ctx["smells"][i]

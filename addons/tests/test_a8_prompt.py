@@ -110,3 +110,25 @@ def test_render_trims_core_classes_to_budget():
     assert len(text) <= pr.MAX_PROMPT_CHARS
     assert any("core class records" in t for t in trims)
     assert "p0.C0 -> p1.C0" in text and '"p0.C0"' in text            # classes on cycle edges are kept longest
+
+
+def test_render_cuts_member_lists_once_and_goes_on(monkeypatch):
+    """Live Tika run: a smell with more than 10 members, still over budget after the cut, looped forever
+    (10 members + '... N more' is 11 entries, so the same list was cut again and again)."""
+    import threading
+    monkeypatch.setattr(pr, "MAX_PROMPT_CHARS", 20000)
+    pk = ["p%d" % i for i in range(30)]
+    ctx = {"batch": "B-1", "phase": 2, "center": {"kind": "package_scc", "packages": pk, "classes": []},
+           "smells": [{"smell_id": "s1", "tool": "arcan", "type": "cyclic_dependency", "level": "package",
+                       "severity": "", "members": pk, "goal": "g", "history": {}}],
+           "scope": {"core": pk, "ring1": [], "ring2": [], "scattered": []}, "classes": {},
+           "cycle_edges": ["p%d.C%d -> p%d.C0" % (i % 30, i, (i + 1) % 30) for i in range(2000)],
+           "other_edges": [], "unused_imports": {}, "edge_members": {}, "limitations": []}
+    out = []
+    th = threading.Thread(target=lambda: out.append(pr.render(ctx)), daemon=True)
+    th.start()
+    th.join(20)
+    assert not th.is_alive(), "render did not finish"
+    text, trims = out[0]
+    assert "prompt budget: dropped 1 smell member lists cut to 10" in trims
+    assert any("cycle edges" in t for t in trims) and len(text) <= pr.MAX_PROMPT_CHARS
