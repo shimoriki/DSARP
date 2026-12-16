@@ -30,13 +30,15 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from .a8 import prompt as pr
 from .a8.archive import save, write_index
 from .a8.base import applied_patches, build_base_tree, load_facts
-from .a8.centers import make_batches
+from .a8.centers import batch_id, make_batches
 from .a8.prompt import MODEL, SYSTEM, context, history, render
 from .a8.targets import applied_groups, load_targets, split_phases
 from .a8.validate import choose, parse
 
 BASE_URL = "https://integrate.api.nvidia.com/v1"
 TRUNCATED = "\n[A8: answer truncated at max_tokens]"
+MAX_TOKENS = 32768          # answer + reasoning; 16384 truncated a 25-smell Tika batch (--max-tokens)
+RETRY_SMELLS = 10           # a batch still truncated is planned again in chunks of at most this many smells
 
 
 def nemotron(prompt: str, system: str = SYSTEM) -> str:
@@ -48,7 +50,7 @@ def nemotron(prompt: str, system: str = SYSTEM) -> str:
     client = OpenAI(base_url=BASE_URL, api_key=key)
     stream = client.chat.completions.create(
         model=MODEL, messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-        temperature=1, top_p=0.95, max_tokens=16384,
+        temperature=1, top_p=0.95, max_tokens=MAX_TOKENS,
         extra_body={"chat_template_kwargs": {"enable_thinking": True}}, stream=True)
     answer, finish = [], None
     for chunk in stream:
@@ -75,6 +77,15 @@ def ask_cached(text: str, ask: Callable[[str], str], cache: Path) -> Tuple[str, 
     cache.write_text(json.dumps({"sha256": key, "model": MODEL, "secs": round(time.time() - t0), "answer": answer},
                                 indent=1), encoding="utf-8")
     return answer, key
+
+
+def _chunks(b: Dict[str, Any], size: int) -> List[Dict[str, Any]]:
+    """The batch's smells in chunks of at most `size`, same center and scope (a superset of what each needs)."""
+    out = []
+    for i in range(0, len(b["smells"]), size):
+        ts = b["smells"][i:i + size]
+        out.append({**b, "batch": batch_id([t["smell_id"] for t in ts]), "smells": ts, "split_from": b["batch"]})
+    return out
 
 
 def _rows(batch: Dict[str, Any], plan: Optional[Dict[str, Any]], why: str, folder: Path, lim: List[str]
@@ -115,7 +126,10 @@ def run(root: Path, ask: Callable[[str], str] = nemotron, all_smells: bool = Fal
     rows: List[Dict[str, Any]] = []
     status: Dict[str, Dict[str, Any]] = {}
     rows_path.write_text("", encoding="utf-8")
-    for b in batches:
+    i = 0
+    while i < len(batches):                                    # truncated batches add their chunks after them
+        b = batches[i]
+        i += 1
         text, trims = render(context(b, facts, hist, tree=tree))
         chosen, plans = None, []
         if len(text) > pr.MAX_PROMPT_CHARS:                    # even the cycle edges do not fit: never sent
@@ -131,8 +145,13 @@ def run(root: Path, ask: Callable[[str], str] = nemotron, all_smells: bool = Fal
                     chosen, plans, why = choose(raws, b, facts, tree)
             except Exception as e:                             # a malformed answer must not end the run
                 chosen, plans, why = None, [], "validation error: %s: %s" % (type(e).__name__, str(e)[:200])
+        if TRUNCATED in answer and chosen is None and len(b["smells"]) > RETRY_SMELLS:
+            subs = _chunks(b, RETRY_SMELLS)
+            batches[i:i] = subs
+            why += "; split into " + ", ".join(s["batch"] for s in subs)
         folder = save(plans_dir, b, text, answer, sha, chosen, plans, why, base, trims, files)
-        rows += _rows(b, chosen, why, folder, list(b["scope"]["trimmed"]) + trims + list(notes))
+        split = ["split from %s after a truncated answer" % b["split_from"]] if b.get("split_from") else []
+        rows += _rows(b, chosen, why, folder, list(b["scope"]["trimmed"]) + trims + list(notes) + split)
         status[b["batch"]] = {"status": "planned" if chosen else "no_plan", "why": why, "folder": str(folder)}
         rows_path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
         write_index(plans_dir, batches, status, dropped)
@@ -143,10 +162,13 @@ def run(root: Path, ask: Callable[[str], str] = nemotron, all_smells: bool = Fal
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
+    global MAX_TOKENS
     p = argparse.ArgumentParser(prog="dsarp_addons.llm_planner", description=__doc__.splitlines()[0])
     p.add_argument("root", type=Path, help="run root (holds results/)")
     p.add_argument("--all", action="store_true", help="plan every kept smell on the clean tree")
+    p.add_argument("--max-tokens", type=int, default=None, help="answer budget (default %d)" % MAX_TOKENS)
     a = p.parse_args(argv)
+    MAX_TOKENS = a.max_tokens or MAX_TOKENS
     if not os.environ.get("NVIDIA_API_KEY"):
         sys.exit("NVIDIA_API_KEY is not set")
     print("plans:", run(a.root, all_smells=a.all))

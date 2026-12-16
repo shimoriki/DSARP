@@ -193,3 +193,43 @@ def test_rows_carry_limitations_and_work_dir_per_tree(tmp_path, setup, monkeypat
     assert seen == [add / "a8_work" / "a8_base"]
     plan = json.loads(next(plans.glob("B-*/*/plan.json")).read_text(encoding="utf-8"))
     assert plan["base"]["work"] == str(add / "a8_work" / "a8_base")
+
+
+def test_truncated_batch_split_and_retried(tmp_path, setup, monkeypatch):
+    """Tika live run: a 25-smell answer hit max_tokens; the batch is planned again in chunks of RETRY_SMELLS."""
+    monkeypatch.setattr(lp, "RETRY_SMELLS", 1)
+    root = _root(tmp_path, removed_s3=False)
+    asked = []
+
+    def ask(p):
+        n = p.count('"smell_id"')
+        asked.append(n)
+        return '{"plans": [{"steps": [' + lp.TRUNCATED if n > 1 else ANSWER
+    lp.run(root, ask=ask, all_smells=True)
+    rows = _rows(root / "results" / "addons" / "llm_fallback_all.jsonl")
+    big = [r for r in rows if r["why"].startswith("unparseable answer (truncated at max_tokens); split into")]
+    subs = [r for r in rows if r["key"] in ("s2", "s3") and r not in big]
+    assert asked.count(1) >= 2 and len(big) == 2 and len(subs) == 2
+    assert len({r["batch"] for r in subs}) == 2
+    assert all(any("split from" in l for l in r["limitations"]) for r in subs)
+
+
+def test_max_tokens_option(tmp_path, monkeypatch):
+    seen = {}
+
+    class Fake:
+        def __init__(self, **kw):
+            self.chat = self
+            self.completions = self
+
+        def create(self, **kw):
+            seen.update(kw)
+            return iter(())
+    import openai
+    monkeypatch.setattr(openai, "OpenAI", Fake)
+    monkeypatch.setenv("NVIDIA_API_KEY", "test-key")
+    monkeypatch.setattr(lp, "run", lambda root, all_smells=False: root)
+    monkeypatch.setattr(lp, "MAX_TOKENS", lp.MAX_TOKENS)
+    lp.main([str(tmp_path), "--max-tokens", "40000"])
+    lp.nemotron("hi")
+    assert seen["max_tokens"] == 40000
