@@ -47,7 +47,7 @@ def nemotron(prompt: str, system: str = SYSTEM) -> str:
     if not key:
         raise RuntimeError("NVIDIA_API_KEY is not set")
     from openai import OpenAI
-    client = OpenAI(base_url=BASE_URL, api_key=key)
+    client = OpenAI(base_url=BASE_URL, api_key=key, max_retries=5)   # Tika: one dropped connection ended a run
     stream = client.chat.completions.create(
         model=MODEL, messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
         temperature=1, top_p=0.95, max_tokens=MAX_TOKENS,
