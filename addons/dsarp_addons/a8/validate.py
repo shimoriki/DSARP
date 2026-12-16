@@ -165,6 +165,9 @@ def validate_plan(raw: Dict[str, Any], batch: Dict[str, Any], facts: Dict[str, A
         if kind == "tool":
             op = st.get("op") if isinstance(st.get("op"), dict) else {}
             notes: List[str] = []
+            if "op" not in op and st.get("technique") in OPS:   # the model often names the op only in technique
+                op = st["op"] = {"op": st["technique"], **op}
+                notes.append("op name taken from technique %s" % st["technique"])
             why += _check_op(op, facts, classes, packages, tree, notes)
             for k in OP_CLASSES.get(op.get("op"), ()):
                 f = fc.get(op.get(k), {}).get("file") if isinstance(op.get(k), str) else None

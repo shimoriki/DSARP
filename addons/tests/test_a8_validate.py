@@ -199,3 +199,15 @@ def test_move_into_new_subpackage_allowed():
     assert sub["steps"][0]["status"] == "valid" and "creates new package a.split" in sub["steps"][0]["reasons"]
     far = va.validate_plan({"steps": [_step(op={**MOVE_B, "to_package": "zz.qq"})]}, _batch(f), f)
     assert far["steps"][0]["status"] == "invalid"
+
+
+def test_op_name_taken_from_technique():
+    """Live Tika run: the model often names the op in "technique" and leaves "op" out of the op dict."""
+    f = _facts(CYCLE)
+    op = {k: v for k, v in MOVE_B.items() if k != "op"}
+    p = va.validate_plan({"steps": [_step(op=op, technique="move_class")]}, _batch(f), f)
+    st, why = _status(p)
+    assert st == "valid" and p["steps"][0]["op"]["op"] == "move_class"
+    assert "op name taken from technique move_class" in why
+    other = va.validate_plan({"steps": [_step(op=op, technique="cyclic_dependency")]}, _batch(f), f)
+    assert _status(other)[0] == "invalid"
