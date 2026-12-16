@@ -122,6 +122,11 @@ def run(root: Path, ask: Callable[[str], str] = nemotron, all_smells: bool = Fal
     hist = history(res)
     base = {"tree": str(tree), "work": str(work), "patches": [str(p) for p in patches], "notes": notes}
     files = {c: f["file"] for c, f in facts["classes"].items()}
+    users: Dict[str, set] = {}                                 # class -> files that use it (import updates on a move)
+    for a, b2 in facts["edges"]:
+        if a in files:
+            users.setdefault(b2, set()).add(files[a])
+    users = {c: sorted(fs) for c, fs in users.items()}
     rows_path = out / ("llm_fallback%s.jsonl" % suffix)
     rows: List[Dict[str, Any]] = []
     status: Dict[str, Dict[str, Any]] = {}
@@ -149,7 +154,7 @@ def run(root: Path, ask: Callable[[str], str] = nemotron, all_smells: bool = Fal
             subs = _chunks(b, RETRY_SMELLS)
             batches[i:i] = subs
             why += "; split into " + ", ".join(s["batch"] for s in subs)
-        folder = save(plans_dir, b, text, answer, sha, chosen, plans, why, base, trims, files)
+        folder = save(plans_dir, b, text, answer, sha, chosen, plans, why, base, trims, files, users)
         split = ["split from %s after a truncated answer" % b["split_from"]] if b.get("split_from") else []
         rows += _rows(b, chosen, why, folder, list(b["scope"]["trimmed"]) + trims + list(notes) + split)
         status[b["batch"]] = {"status": "planned" if chosen else "no_plan", "why": why, "folder": str(folder)}

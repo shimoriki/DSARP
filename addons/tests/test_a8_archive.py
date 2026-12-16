@@ -140,3 +140,18 @@ def test_same_answer_new_validation_gets_new_folder(tmp_path):
     assert (tmp_path / b["batch"] / "latest.txt").read_text(encoding="utf-8") == second.name
     lines = [json.loads(l) for l in (tmp_path / "archive.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(lines) == 2 and lines[0]["answer_sha"] == lines[1]["answer_sha"]
+
+
+def test_contract_move_keeps_module_and_allows_importers():
+    """Tika live run: a moved class lands in its own module's source root, not the batch's first root, and the
+    files that use it may update their imports."""
+    files = {"a.A": "mod1/src/main/java/a/A.java", "b.B": "mod2/src/main/java/b/B.java",
+             "b.C": "mod2/src/main/java/b/C.java"}
+    batch = {"scope": {"files": dict(files)}}
+    plan = {"steps": [{"status": "valid", "files": [], "test_files": [], "creates": [],
+                       "op": {"op": "move_class", "class": "b.B", "from_package": "b", "to_package": "a"}}]}
+    users = {"b.B": ["mod1/src/main/java/a/A.java", "mod2/src/main/java/b/C.java", "mod2/src/main/java/b/B.java"]}
+    c = ar.scope_contract(batch, plan, files, users)
+    assert c["new_files"] == ["mod2/src/main/java/a/B.java"]
+    assert c["files"] == ["mod2/src/main/java/b/B.java"]
+    assert c["mechanical"] == ["mod1/src/main/java/a/A.java", "mod2/src/main/java/b/C.java"]

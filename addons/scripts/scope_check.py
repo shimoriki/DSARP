@@ -3,7 +3,8 @@
     py scripts/scope_check.py <plan.json> <patch>     # exit 1 and one line per violation when it does not
 
 The contract (plan.json "scope_contract") lists the production files the plan may edit, the test files it may
-update mechanically, and the new files it may create (a '*' in a new-file pattern matches one file name).
+update mechanically, the new files it may create (a '*' in a new-file pattern matches one file name), and the
+files using a moved class ("mechanical"), which may change import lines only.
 """
 from __future__ import annotations
 
@@ -15,6 +16,22 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 HEADER = re.compile(r"^diff --git a/(.+?) b/(.+)$")
+
+
+IMPORT = re.compile(r"^\s*(import\s+[\w.]+(\.\*)?\s*;)?\s*$")     # an import line or a blank line
+
+
+def _changed(patch: Path) -> Dict[str, List[str]]:
+    """path -> the lines a git patch adds or removes in it (without the +/- marker)."""
+    out: Dict[str, List[str]] = {}
+    cur = None
+    for line in patch.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = HEADER.match(line)
+        if m:
+            cur = out.setdefault(m.group(2), [])
+        elif cur is not None and line[:1] in "+-" and not line.startswith(("+++ ", "--- ")):
+            cur.append(line[1:])
+    return out
 
 
 def _flush(cur: Dict[str, str]) -> List[Tuple[str, str]]:
@@ -52,11 +69,16 @@ def _is_test(path: str) -> bool:
 def scope_violations(plan: Dict, patch: Path) -> List[str]:
     c = plan["scope_contract"]
     files, tests, new = set(c.get("files", [])), set(c.get("test_files", [])), c.get("new_files", [])
+    mech = set(c.get("mechanical", []))
+    changed = _changed(Path(patch))
     out = []
     for kind, path in _changes(Path(patch)):
         if kind == "new":
             if not any(fnmatch.fnmatchcase(path, p) and path.count("/") == p.count("/") for p in new):
                 out.append("creates a file outside the plan: %s" % path)
+        elif path in mech and path not in files and path not in tests and kind == "edit":
+            if not all(IMPORT.match(l) for l in changed.get(path, [])):
+                out.append("changes more than imports in %s" % path)
         elif path not in files and path not in tests:
             verb = "deletes" if kind == "deleted" else "edits"
             out.append("%s a %sfile outside the plan: %s" % (verb, "test " if _is_test(path) else "", path))

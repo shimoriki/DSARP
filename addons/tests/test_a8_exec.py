@@ -210,3 +210,16 @@ def test_no_code_deletes_exec_dirs():
     assert bad == []
     text = (SCRIPTS / "a8_exec.py").read_text(encoding="utf-8")
     assert not re.search(r"rmtree|unlink|remove_tree|os\.remove|reset --hard|clean -", text)
+
+
+def test_scope_check_mechanical_files_imports_only(tmp_path):
+    """A user of a moved class may change its import lines only."""
+    contract = {**CONTRACT, "mechanical": ["src/main/java/q/User.java"]}
+    ok = tmp_path / "ok.patch"
+    ok.write_text("diff --git a/src/main/java/q/User.java b/src/main/java/q/User.java\n--- a/src/main/java/q/User.java\n"
+                  "+++ b/src/main/java/q/User.java\n@@ -1,2 +1,2 @@\n-import b.B;\n+import a.B;\n \n", encoding="utf-8")
+    assert sc.scope_violations({"scope_contract": contract}, ok) == []
+    bad = tmp_path / "bad.patch"
+    bad.write_text(ok.read_text(encoding="utf-8") + "@@ -9 +9 @@\n-    int x = 1;\n+    int x = 2;\n", encoding="utf-8")
+    assert sc.scope_violations({"scope_contract": contract}, bad) == [
+        "changes more than imports in src/main/java/q/User.java"]

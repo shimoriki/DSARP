@@ -233,3 +233,13 @@ def test_max_tokens_option(tmp_path, monkeypatch):
     lp.main([str(tmp_path), "--max-tokens", "40000"])
     lp.nemotron("hi")
     assert seen["max_tokens"] == 40000
+
+
+def test_run_contract_lists_importers_of_moved_class(tmp_path, setup):
+    stub, _ = setup
+    root = _root(tmp_path)
+    lp.run(root, ask=stub)
+    plans = root / "results" / "addons" / "llm_plans"
+    planned = [json.loads(p.read_text(encoding="utf-8")) for p in plans.glob("B-*/*/plan.json")]
+    moved = [p for p in planned if p["plan"]]
+    assert moved and moved[0]["scope_contract"]["mechanical"] == ["src/main/java/a/A.java"]   # a.A uses b.B

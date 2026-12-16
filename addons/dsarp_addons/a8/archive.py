@@ -23,10 +23,16 @@ def _root_of(scope: Dict[str, Any]) -> str:
     return "src/main/java/"
 
 
-def scope_contract(batch: Dict[str, Any], plan: Optional[Dict[str, Any]], facts_files: Dict[str, str]
-                   ) -> Dict[str, Any]:
-    """Files the valid steps may edit, test files they may update mechanically, and new files they may create."""
-    files, tests, new = set(), set(), set()
+def _src_root(cls: str, f: Optional[str], default: str) -> str:
+    tail = cls.replace(".", "/") + ".java"
+    return f[: -len(tail)] if f and f.endswith(tail) else default
+
+
+def scope_contract(batch: Dict[str, Any], plan: Optional[Dict[str, Any]], facts_files: Dict[str, str],
+                   users: Optional[Dict[str, List[str]]] = None) -> Dict[str, Any]:
+    """Files the valid steps may edit, test files they may update mechanically, new files they may create, and
+    the files using a moved class, which may change their imports only (`mechanical`)."""
+    files, tests, new, mech = set(), set(), set(), set()
     root = _root_of(batch["scope"])
     for s in (plan or {}).get("steps", []):
         if s["status"] != "valid":
@@ -37,13 +43,17 @@ def scope_contract(batch: Dict[str, Any], plan: Optional[Dict[str, Any]], facts_
         for k in ("class", "from_class", "to_class", "client", "provider", "owner"):
             if op.get(k) in facts_files:
                 files.add(facts_files[op[k]])
-        if op.get("op") == "move_class":
-            new.add(root + op["to_package"].replace(".", "/") + "/" + op["class"].rsplit(".", 1)[1] + ".java")
-        if op.get("op") == "extract_interface":
-            new.add(root + op["interface_package"].replace(".", "/") + "/*.java")
+        if op.get("op") == "move_class":                      # a moved class stays in its own module
+            own = _src_root(op["class"], facts_files.get(op["class"]), root)
+            new.add(own + op["to_package"].replace(".", "/") + "/" + op["class"].rsplit(".", 1)[1] + ".java")
+            mech.update((users or {}).get(op["class"], []))
+        if op.get("op") == "extract_interface":                # next to the provider it is extracted from
+            own = _src_root(op["provider"], facts_files.get(op["provider"]), root)
+            new.add(own + op["interface_package"].replace(".", "/") + "/*.java")
         for c in s.get("creates") or []:
             new.add(root + c.replace(".", "/") + ".java")
-    return {"files": sorted(files), "test_files": sorted(tests), "new_files": sorted(new)}
+    return {"files": sorted(files), "test_files": sorted(tests), "new_files": sorted(new),
+            "mechanical": sorted(mech - files - tests)}
 
 
 def _steps_md(plan: Dict[str, Any]) -> List[str]:
@@ -86,7 +96,8 @@ def render_plan_md(batch: Dict[str, Any], plan: Optional[Dict[str, Any]], alts: 
     lines += ["## Scope contract", "",
               "- May edit: %s" % (", ".join("`%s`" % f for f in contract["files"]) or "nothing"),
               "- May update mechanically (imports, renamed references only): %s"
-              % (", ".join("`%s`" % f for f in contract["test_files"]) or "nothing"),
+              % (", ".join("`%s`" % f for f in contract["test_files"] + contract.get("mechanical", []))
+                 or "nothing"),
               "- May create: %s" % (", ".join("`%s`" % f for f in contract["new_files"]) or "nothing"),
               "- Everything else is forbidden: other files, other `src/test` files, Serializable and reflectively "
               "loaded classes. Public API that moves keeps a deprecated delegate at the old name.", "",
@@ -127,13 +138,14 @@ def _write_new(path: Path, text: str) -> None:
 
 def save(plans_dir: Path, batch: Dict[str, Any], prompt: str, answer: str, prompt_sha: str,
          chosen: Optional[Dict[str, Any]], alts: List[Dict[str, Any]], why: str, base: Dict[str, Any],
-         limitations: List[str] = (), facts_files: Optional[Dict[str, str]] = None) -> Path:
+         limitations: List[str] = (), facts_files: Optional[Dict[str, str]] = None,
+         users: Optional[Dict[str, List[str]]] = None) -> Path:
     """The folder of this prompt, answer and validated plan; an existing folder (all three the same) is left as it is,
     so a cached answer re-validated by a changed validator gets a new folder next to the old one."""
     bdir = plans_dir / batch["batch"]
     answer_sha = hashlib.sha256((answer or "").encode("utf-8")).hexdigest()[:8]
     files = facts_files if facts_files is not None else batch["scope"]["files"]
-    contract = scope_contract(batch, chosen, files)
+    contract = scope_contract(batch, chosen, files, users)
     lim = list(batch["scope"]["trimmed"]) + list(limitations) + list(base.get("notes", []))
     others = [a for a in alts if a is not chosen]                  # before chosen is copied below
     if chosen is not None:
