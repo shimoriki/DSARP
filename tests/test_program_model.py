@@ -13,7 +13,7 @@ from pathlib import Path
 import networkx as nx
 import pytest
 
-from dsarp import buildinfo, sources, wiring
+from dsarp import buildinfo, extractor, sources, wiring
 from dsarp.config import parse_config
 from dsarp.program import ProgramModel, build_model
 
@@ -81,6 +81,23 @@ def test_wiring_references():
 
 
 @needs_jdk
+def test_load_normalizes_windows_paths(tmp_path):
+    # On Windows the extractor writes backslash paths; sources.discover uses forward slashes.
+    tsv = {
+        "files": "file\tlines\timports\n.\\core\\src\\test\\java\\A.java\t3\t0\n",
+        "types": "type\tfile\tline\tend_line\tabstract\tfinal\tstatic\tdeprecated\n"
+                 "A\tcore\\src\\test\\java\\A.java\t1\t3\t0\t0\t0\t0\n",
+        "members": "params\tline\tend_line\tstatic\tabstract\tfinal\tdeprecated\toverride\n",
+        "deps": "count\tline\n",
+        "diagnostics": "count\n",
+    }
+    for name, text in tsv.items():
+        (tmp_path / f"{name}.tsv").write_text(text, encoding="utf-8")
+    t = extractor.load(tmp_path)
+    assert t["files"]["file"].tolist() == ["core/src/test/java/A.java"]
+    assert t["types"]["file"].tolist() == ["core/src/test/java/A.java"]
+
+
 def test_types_members_and_flags(model):
     t = model.types.set_index("type")
     assert len(t) == 7
@@ -88,6 +105,8 @@ def test_types_members_and_flags(model):
     assert t.loc["com.acme.core.Service", "protected"]
     assert not t.loc["com.acme.core.internal.Activator", "api"]       # not in Export-Package
     assert not t.loc["com.acme.core.EngineTest", "api"]               # test code
+    assert t.loc["com.acme.core.EngineTest", "is_test"]
+    assert not t.loc["com.acme.core.Engine", "is_test"]
     assert t.loc["com.acme.core.Engine", "wiring_refs"] == 1
     m = model.members.set_index("member")
     legacy = m.loc["com.acme.core.Engine#legacy(java.lang.String)"]

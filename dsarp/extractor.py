@@ -94,5 +94,8 @@ def load(out_dir: str | Path) -> dict[str, pd.DataFrame]:
         for c in cols:
             tables[name][c] = tables[name][c] == "1"
     for name in ("files", "types"):
-        tables[name]["file"] = tables[name]["file"].str.replace(r"^\./", "", regex=True)
+        # Forward slashes: on Windows the extractor writes backslashes, and the merge with
+        # sources.discover (forward slashes) then matched nothing, so is_test/module were lost.
+        tables[name]["file"] = (tables[name]["file"].str.replace("\\", "/", regex=False)
+                                .str.replace(r"^\./", "", regex=True))
     return tables
