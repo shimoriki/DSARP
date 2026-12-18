@@ -11,6 +11,11 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
     return subprocess.run(["git", "-C", str(repo), *args], check=check, capture_output=True, text=True)
 
 
+def write_patch(path: str | Path, patch: str) -> None:
+    """Write a git patch byte for byte: text mode on Windows would turn "\n" into "\r\n" and git apply rejects it."""
+    Path(path).write_text(patch, encoding="utf-8", newline="\n")
+
+
 class Workspace:
     """A clean copy of ``repo`` at ``commit`` in ``path`` that can be reset between attempts."""
 

@@ -34,7 +34,7 @@ from ..outcome import verified_status
 from ..plan.run import _benefit
 from .debug import Tester, keep_passing
 from .run import Verifier, _renamed
-from .workspace import Workspace
+from .workspace import Workspace, write_patch
 from . import compile as cmp
 from .rewrite import openrewrite_recipe
 
@@ -305,7 +305,7 @@ class Combiner:
                 self.log(f"build: {cmpb['status']} ({cmpb.get('reason', '')})")
                 self.v.rw.apply(ws.path, all_ops, checks_of(kept))
             patch = ws.diff()
-            (out_dir / "plan.patch").write_text(patch)
+            write_patch(out_dir / "plan.patch", patch)
             (out_dir / "rewrite.yml").write_text(openrewrite_recipe(all_ops, "dsarp.combined"))
             result.update({
                 "compiles": ok, "compile_runs": runs["n"], "seconds": round(time.time() - t0, 1),

@@ -39,7 +39,7 @@ from . import instances as inst
 from .debug import Tester, keep_passing
 from .detectors import run_detector
 from .rewrite import Rewriter, openrewrite_recipe
-from .workspace import Workspace
+from .workspace import Workspace, write_patch
 
 
 def _flag(s: pd.Series) -> pd.Series:
@@ -183,7 +183,7 @@ class Verifier:
             self.rw.apply(ws.path, todo, checks[:len(todo)])
             cur = ws.commit_all(f"step {i}")
             patch = ws.diff_between(prev, cur)
-            (sdir / f"step_{i:02d}.patch").write_text(patch)
+            write_patch(sdir / f"step_{i:02d}.patch", patch)
             compiles = None
             if self.build_tool != "none" and modules:
                 compiles = bld.build(ws.path, modules, [], self.build_tool).compiled
@@ -340,7 +340,7 @@ class Verifier:
         info["stubs"] = sorted(by_file[f] for f in stubs if f not in bad)
         info["failed"] = sorted(by_file[f] for f in bad)
         if info["stubs"]:
-            (out / "compat.patch").write_text(ws.diff_since_stage())
+            write_patch(out / "compat.patch", ws.diff_since_stage())
             res_c = copy.copy(res)
             res_c.created = list(res.created) + [f for f in stubs if f not in bad]
             m = self.measure(group, res_c, comp, kept_ops)
@@ -414,7 +414,7 @@ class Verifier:
                     rec.update(self.measure(group, res, comp, kept_ops))
             # patch and recipe
             patch = ws.diff()
-            (out / "plan.patch").write_text(patch)
+            write_patch(out / "plan.patch", patch)
             (out / "rewrite.yml").write_text(openrewrite_recipe(kept_ops, f"dsarp.{gid.replace('-', '_')}"))
             (out / "operations.json").write_text(json.dumps({"kept": kept_ops, "dropped": rec["dropped_operations"]},
                                                             indent=1))
